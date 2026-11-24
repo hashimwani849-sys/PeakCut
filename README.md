@@ -1,3 +1,12 @@
+---
+title: PeakCut
+emoji: 🎬
+colorFrom: indigo
+colorTo: orange
+sdk: docker
+app_port: 7860
+---
+
 # PeakCut
 
 Turn long videos and live streams into captioned vertical clips, ready to post. Free and open source: run it on
