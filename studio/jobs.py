@@ -1323,7 +1323,7 @@ def _run_job(job):
 
     cpus = os.cpu_count() or 4
     # clips are made side by side: most of a clip's time is waiting (its piece downloading, the AI listening), not CPU.
-    renders = ThreadPoolExecutor(max(2, min(6, cpus // 3)))
+    renders = ThreadPoolExecutor(2)  # Low-RAM mobile mode: 2 clips at a time
     futures = []
     step = BLOCK * 16000 if span > PROGRESSIVE_FROM else hi - lo
     blocks = [(x, min(hi, x + step)) for x in range(lo, hi, step)] or [(lo, hi)]

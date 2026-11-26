@@ -18,16 +18,20 @@ COPY --chown=user:user requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY --chown=user:user studio studio
 COPY --chown=user:user web web
+COPY --chown=user:user auto_uploader.py viral_hunter.py start_railway.sh ./
+RUN chmod +x start_railway.sh
 
 ENV PEAKCUT_DATA=/home/user/app/data \
     PEAKCUT_HOST=0.0.0.0 \
-    PEAKCUT_PORT=7860 \
+    PORT=7860 \
     PEAKCUT_TRUST_PROXY=1 \
+    PEAKCUT_KEEP_SOURCE=0 \
+    PEAKCUT_TIDY=1 \
     PYTHONUNBUFFERED=1
 
 RUN mkdir -p /home/user/app/data && chown -R user:user /home/user
 USER user
 
 EXPOSE 7860
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/healthz', timeout=4)"
-CMD ["python", "-m", "studio.server"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s CMD python -c "import os, urllib.request; p = os.environ.get('PEAKCUT_PORT') or os.environ.get('PORT') or '8765'; urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=4)"
+CMD ["bash", "start_railway.sh"]
