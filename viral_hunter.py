@@ -295,26 +295,29 @@ def try_live_fallback(cfg: dict, dry_run: bool = False) -> bool:
         return False
     streams = [
         s for s in streams
-        if isinstance(s, dict) and s.get("url") and int(s.get("viewers") or 0) >= min_viewers
+        if isinstance(s, dict)
+        and isinstance(s.get("channels"), dict)
+        and any(s["channels"].values())
+        and int(s.get("viewers") or 0) >= min_viewers
     ]
     streams.sort(key=lambda s: int(s.get("viewers") or 0), reverse=True)
     if not streams:
         return False
 
     pick = streams[0]
-    name = pick.get("name") or pick.get("login") or "Streamer"
-    url = pick["url"]
-    plat = "twitch" if "twitch.tv" in url.lower() else "kick" if "kick.com" in url.lower() else ""
-    if not plat:
+    name = pick.get("name") or pick.get("key") or "Streamer"
+    chs = {k: v for k, v in pick["channels"].items() if v}
+    if not chs:
         return False
+    url = next(iter(chs.values()))
     log(f"[LIVE PICK] '{name}' ({pick.get('game') or 'Gaming'}) | {int(pick.get('viewers') or 0):,} viewers | {url}")
     if dry_run:
         return True
 
     code, res = api_post("/api/discover/follow", {
         "name": name,
-        "channels": {plat: url},
-        "game": pick.get("game") or "",
+        "channels": chs,
+        "live_on": pick.get("platform") or next(iter(chs.keys())),
         "record": True,
     })
     if code in (200, 201):
