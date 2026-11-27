@@ -65,6 +65,6 @@ jobs:
           PEAKCUT_AI_KEY: ${{ secrets.PEAKCUT_AI_KEY }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
-          CLOUD_SLICE_SEC: "540"
+          CLOUD_SLICE_SEC: "420"
           CLOUD_MAX_CLIPS: "3"
         run: python cloud_runner.py

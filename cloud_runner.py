@@ -7,6 +7,7 @@ YouTube account.
 """
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -17,8 +18,9 @@ from studio import accounts, ai, auth, brain, config, ctx, db, discover, fetch_m
 
 
 SEEN_FILE = config.DATA_DIR / "cloud_seen.json"
-SLICE_SEC = int(os.environ.get("CLOUD_SLICE_SEC", "1200"))   # 20-minute highlight slice
-MAX_CLIPS = int(os.environ.get("CLOUD_MAX_CLIPS", "4"))
+SLICE_SEC = int(os.environ.get("CLOUD_SLICE_SEC", "420"))    # 7-minute highlight slice
+MAX_CLIPS = int(os.environ.get("CLOUD_MAX_CLIPS", "3"))
+TOURNAMENT_LOGINS = {"pgl", "esl_csgo", "eslcs", "valorant", "riotgames", "blastpremier"}
 
 
 def load_seen() -> dict:
@@ -49,9 +51,16 @@ def pick_viral_twitch_slice(seen: dict) -> dict | None:
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] discover failed: {e}", flush=True)
 
-    # Prefer English streams first, then highest live viewer count
+    # Prefer English solo streamers first, then highest live viewer count
     streams = [s for s in streams if isinstance(s, dict) and (s.get("channels") or {}).get("twitch")]
-    streams.sort(key=lambda s: (s.get("lang") == "en", int(s.get("viewers") or 0)), reverse=True)
+    streams.sort(
+        key=lambda s: (
+            s.get("lang") == "en",
+            s["channels"]["twitch"].rstrip("/").split("/")[-1].lower() not in TOURNAMENT_LOGINS,
+            int(s.get("viewers") or 0),
+        ),
+        reverse=True,
+    )
 
     tried_logins = set()
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "playlistend": 5, "skip_download": True}
@@ -94,6 +103,29 @@ def pick_viral_twitch_slice(seen: dict) -> dict | None:
     return None
 
 
+def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, end: float) -> Path:
+    """Download a VOD slice quickly via direct HLS m3u8 stream-copy (avoids slow yt-dlp download_ranges)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"{stem}.mp4"
+    dur = max(60.0, end - start)
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=720]/best"}) as ydl:
+            info = ydl.extract_info(vod_url, download=False)
+            stream_url = info.get("url")
+        if stream_url:
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.1f}", "-t", f"{dur:.1f}",
+                 "-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)],
+                check=True,
+                timeout=240,
+            )
+            if out.is_file() and out.stat().st_size > 100_000:
+                return out
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] Fast slice copy failed ({e}); falling back to media.download_section", flush=True)
+    return media.download_section(vod_url, out_dir, stem, start, end, height=720)
+
+
 def main() -> int:
     db.init()
     render.install_fonts()
@@ -121,9 +153,8 @@ def main() -> int:
               f"{pick['vod_url']} [{pick['start']:.0f}s - {pick['end']:.0f}s]", flush=True)
 
         work_dir = config.TMP_DIR / "cloud_slice"
-        work_dir.mkdir(parents=True, exist_ok=True)
-        slice_path = media.download_section(
-            pick["vod_url"], work_dir, f"slice_{int(time.time())}", pick["start"], pick["end"], height=720
+        slice_path = download_fast_slice(
+            pick["vod_url"], work_dir, f"slice_{int(time.time())}", pick["start"], pick["end"]
         )
         print(f"[DOWNLOADED] {slice_path.name} ({slice_path.stat().st_size / (1024*1024):.1f} MB)", flush=True)
 
