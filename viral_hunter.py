@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Viral YouTube Hunter for PeakCut.
+"""Viral Hunter for PeakCut.
 
 Discovers trending/high-view YouTube videos across configured niches, filters out
 livestreams/Shorts/overlong VODs, and feeds PeakCut's queue one at a time when
-room opens up. PeakCut cuts clips with Gemini AI and auto_uploader.py publishes
-them to YouTube Shorts while cleaning up phone storage.
+room opens up. If running on a cloud server where YouTube blocks datacenter IPs
+(and no PEAKCUT_YT_PROXIES are set), backs off YouTube and falls back to
+PeakCut's live Twitch/Kick discovery so viral gaming clips keep flowing 24/7.
 """
 import argparse
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import os
 from pathlib import Path
 
 import yt_dlp
@@ -28,6 +29,7 @@ PORT = os.environ.get("PEAKCUT_PORT") or os.environ.get("PORT") or "8765"
 API_BASE = f"http://127.0.0.1:{PORT}"
 
 YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/|/live/)([A-Za-z0-9_-]{11})")
+BOT_CHECK_RE = re.compile(r"Sign in to confirm you.?re not a bot|confirm you are not a bot", re.I)
 
 DEFAULT_CONFIG = {
     "queries": ["GTA 6 gameplay", "viral gaming moments", "anime recap"],
@@ -36,9 +38,11 @@ DEFAULT_CONFIG = {
     "min_views": 100000,
     "min_duration_sec": 120,
     "max_duration_sec": 2400,
-    "max_active_queue": 2,
+    "max_active_queue": 1,
     "poll_interval_sec": 300,
     "results_per_query": 12,
+    "enable_live_fallback": True,
+    "min_live_viewers": 2000,
     "job_options": {
         "max_clips": 6,
         "min_len": 20,
@@ -73,17 +77,18 @@ def load_config() -> dict:
 
 
 def load_state() -> dict:
-    """Load persisted hunter state (seen video IDs and niche rotation index)."""
+    """Load persisted hunter state."""
     if STATE_FILE.is_file():
         try:
             s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if isinstance(s, dict):
                 s.setdefault("seen_ids", [])
                 s.setdefault("next_query_idx", 0)
+                s.setdefault("yt_blocked_until", 0.0)
                 return s
         except Exception:  # noqa: BLE001
             pass
-    return {"seen_ids": [], "next_query_idx": 0}
+    return {"seen_ids": [], "next_query_idx": 0, "yt_blocked_until": 0.0}
 
 
 def save_state(state: dict) -> None:
@@ -103,7 +108,7 @@ def extract_yt_id(url: str) -> str:
 def api_get(path: str):
     """GET JSON from PeakCut local API."""
     try:
-        with urllib.request.urlopen(f"{API_BASE}{path}", timeout=10) as resp:
+        with urllib.request.urlopen(f"{API_BASE}{path}", timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:  # noqa: BLE001
         return None
@@ -130,7 +135,7 @@ def api_post(path: str, payload: dict) -> tuple[int, dict]:
 
 
 def existing_job_ids_and_active() -> tuple[set[str], int]:
-    """Return (known YouTube IDs in PeakCut jobs, count of active queued/running jobs)."""
+    """Return (known YouTube IDs in PeakCut jobs, count of active queued/running/live jobs)."""
     jobs = api_get("/api/jobs")
     if not isinstance(jobs, list):
         return set(), -1
@@ -139,12 +144,17 @@ def existing_job_ids_and_active() -> tuple[set[str], int]:
     for j in jobs:
         if not isinstance(j, dict):
             continue
-        if j.get("status") in ("queued", "running"):
+        if j.get("status") in ("queued", "running", "live"):
             active += 1
         yid = extract_yt_id((j.get("source") or {}).get("url", ""))
         if yid:
             known.add(yid)
     return known, active
+
+
+def _yt_proxy() -> str:
+    proxies = [p.strip() for p in os.environ.get("PEAKCUT_YT_PROXIES", "").split(",") if p.strip()]
+    return proxies[0] if proxies else ""
 
 
 def search_viral_for_query(query: str, cfg: dict, skip_ids: set[str]) -> list[dict]:
@@ -160,6 +170,9 @@ def search_viral_for_query(query: str, cfg: dict, skip_ids: set[str]) -> list[di
         "playlistend": int(cfg.get("results_per_query", 12)),
         "socket_timeout": 15,
     }
+    proxy = _yt_proxy()
+    if proxy:
+        opts["proxy"] = proxy
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(search_url, download=False)
@@ -199,35 +212,45 @@ def search_viral_for_query(query: str, cfg: dict, skip_ids: set[str]) -> list[di
     return candidates
 
 
-def verify_candidate(candidate: dict) -> dict | None:
-    """Fetch single-video metadata to ensure it is public, non-live, and clippable."""
+def verify_candidate(candidate: dict) -> tuple[dict | None, bool]:
+    """Fetch single-video metadata to ensure it is public, non-live, and clippable.
+
+    Returns (verified_candidate_or_None, bot_blocked_flag).
+    """
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 15}
+    proxy = _yt_proxy()
+    if proxy:
+        opts["proxy"] = proxy
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(candidate["url"], download=False)
     except Exception as e:  # noqa: BLE001
-        log(f"[SKIP] Metadata check failed for {candidate['id']}: {e}")
-        return None
+        err = str(e)
+        if BOT_CHECK_RE.search(err):
+            log("[WARN] YouTube bot-check detected on server IP; backing off YouTube for 30m.")
+            return None, True
+        log(f"[SKIP] Metadata check failed for {candidate['id']}: {err[:200]}")
+        return None, False
     if not isinstance(info, dict):
-        return None
+        return None, False
     if info.get("is_live") or info.get("live_status") == "is_live":
-        return None
+        return None, False
     avail = info.get("availability")
     if avail and avail not in ("public", "unlisted"):
-        return None
+        return None, False
     subs = set((info.get("subtitles") or {}).keys()) | set((info.get("automatic_captions") or {}).keys())
     candidate["has_subs"] = bool(subs)
     candidate["views"] = int(info.get("view_count") or candidate["views"])
     candidate["duration"] = int(info.get("duration") or candidate["duration"])
     candidate["channel"] = info.get("uploader") or info.get("channel") or candidate["channel"]
-    return candidate
+    return candidate, False
 
 
-def pick_best_candidate(cfg: dict, state: dict, skip_ids: set[str]) -> dict | None:
-    """Select one top viral candidate across configured queries."""
+def pick_best_candidate(cfg: dict, state: dict, skip_ids: set[str]) -> tuple[dict | None, bool]:
+    """Select one top viral YouTube candidate across configured queries."""
     queries = [q for q in (cfg.get("queries") or []) if str(q).strip()]
     if not queries:
-        return None
+        return None, False
 
     mode = cfg.get("selection_mode", "rotate_niche")
     start_idx = int(state.get("next_query_idx", 0)) % len(queries)
@@ -239,19 +262,66 @@ def pick_best_candidate(cfg: dict, state: dict, skip_ids: set[str]) -> dict | No
             pool.extend(search_viral_for_query(q, cfg, skip_ids))
         pool.sort(key=lambda c: c["views"], reverse=True)
         for cand in pool[:5]:
-            verified = verify_candidate(cand)
+            verified, blocked = verify_candidate(cand)
+            if blocked:
+                return None, True
             if verified:
-                return verified
-        return None
+                return verified, False
+        return None, False
 
     for offset, q in enumerate(ordered):
         cands = search_viral_for_query(q, cfg, skip_ids)
         for cand in cands[:3]:
-            verified = verify_candidate(cand)
+            verified, blocked = verify_candidate(cand)
+            if blocked:
+                return None, True
             if verified:
                 state["next_query_idx"] = (start_idx + offset + 1) % len(queries)
-                return verified
-    return None
+                return verified, False
+    return None, False
+
+
+def try_live_fallback(cfg: dict, dry_run: bool = False) -> bool:
+    """When YouTube downloads are blocked on datacenter IP, auto-record top live Twitch/Kick streamer."""
+    if not cfg.get("enable_live_fallback", True):
+        return False
+    min_viewers = int(cfg.get("min_live_viewers", 2000))
+    streams = []
+    for path in ("/api/discover/gta", "/api/discover/live?lang=en&kind=gaming"):
+        data = api_get(path)
+        if isinstance(data, dict):
+            streams.extend(data.get("streams") or [])
+    if not streams:
+        return False
+    streams = [
+        s for s in streams
+        if isinstance(s, dict) and s.get("url") and int(s.get("viewers") or 0) >= min_viewers
+    ]
+    streams.sort(key=lambda s: int(s.get("viewers") or 0), reverse=True)
+    if not streams:
+        return False
+
+    pick = streams[0]
+    name = pick.get("name") or pick.get("login") or "Streamer"
+    url = pick["url"]
+    plat = "twitch" if "twitch.tv" in url.lower() else "kick" if "kick.com" in url.lower() else ""
+    if not plat:
+        return False
+    log(f"[LIVE PICK] '{name}' ({pick.get('game') or 'Gaming'}) | {int(pick.get('viewers') or 0):,} viewers | {url}")
+    if dry_run:
+        return True
+
+    code, res = api_post("/api/discover/follow", {
+        "name": name,
+        "channels": {plat: url},
+        "game": pick.get("game") or "",
+        "record": True,
+    })
+    if code in (200, 201):
+        log(f"[LIVE STARTED] Recording {name} via PeakCut live discovery -> auto_uploader will publish clips!")
+        return True
+    log(f"[WARN] Live fallback failed (HTTP {code}): {res}")
+    return False
 
 
 def run_cycle(dry_run: bool = False) -> None:
@@ -263,14 +333,28 @@ def run_cycle(dry_run: bool = False) -> None:
         log("[WAIT] PeakCut backend is unreachable; skipping cycle.")
         return
 
-    max_q = int(cfg.get("max_active_queue", 2))
+    max_q = int(cfg.get("max_active_queue", 1))
     if not dry_run and active >= max_q:
         log(f"[IDLE] Queue already has {active} active job(s) (limit={max_q}). Waiting for room...")
         return
 
+    if time.time() < float(state.get("yt_blocked_until", 0.0)):
+        if try_live_fallback(cfg, dry_run=dry_run):
+            return
+        log("[IDLE] Waiting out YouTube datacenter block; no live stream picked.")
+        return
+
     skip_ids = set(state.get("seen_ids", [])) | job_ids
-    pick = pick_best_candidate(cfg, state, skip_ids)
+    pick, bot_blocked = pick_best_candidate(cfg, state, skip_ids)
+    if bot_blocked:
+        state["yt_blocked_until"] = time.time() + 1800
+        save_state(state)
+        try_live_fallback(cfg, dry_run=dry_run)
+        return
+
     if not pick:
+        if try_live_fallback(cfg, dry_run=dry_run):
+            return
         log("[NONE] No new viral video matched filters this cycle.")
         return
 
@@ -293,10 +377,14 @@ def run_cycle(dry_run: bool = False) -> None:
         if code in (400, 422):
             state["seen_ids"].append(pick["id"])
             save_state(state)
+        elif code == 503 and BOT_CHECK_RE.search(str(res)):
+            state["yt_blocked_until"] = time.time() + 1800
+            save_state(state)
+            try_live_fallback(cfg, dry_run=False)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Viral YouTube hunter for PeakCut")
+    parser = argparse.ArgumentParser(description="Viral YouTube & Live Stream hunter for PeakCut")
     parser.add_argument("--dry-run", action="store_true", help="Scan and display top viral pick without queueing")
     parser.add_argument("--once", action="store_true", help="Run a single cycle and exit")
     args = parser.parse_args()
@@ -305,7 +393,7 @@ def main() -> None:
         run_cycle(dry_run=args.dry_run)
         return
 
-    log("=== Viral YouTube Hunter Started ===")
+    log("=== Viral Hunter Started ===")
     while True:
         try:
             run_cycle(dry_run=False)
