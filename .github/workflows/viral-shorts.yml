@@ -4,6 +4,16 @@ on:
   schedule:
     - cron: "0 */6 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: auto (publish today's quota + buffer tomorrow), prepare_only (render & stage only), or publish_only"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - prepare_only
+          - publish_only
 
 concurrency:
   group: peakcut-viral-shorts
@@ -43,6 +53,7 @@ jobs:
           path: |
             runner_data/models
             runner_data/cloud_seen.json
+            runner_data/cloud_queue
           key: peakcut-state-v1-${{ github.run_id }}
           restore-keys: |
             peakcut-state-v1-
@@ -67,4 +78,8 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           CLOUD_SLICE_SEC: "420"
           CLOUD_MAX_CLIPS: "2"
+          CLOUD_MAX_DAILY_UPLOADS: "4"
+          CLOUD_BATCH_UPLOADS: "2"
+          CLOUD_TARGET_BUFFER: "6"
+          CLOUD_MODE: ${{ github.event.inputs.mode || 'auto' }}
         run: python cloud_runner.py
