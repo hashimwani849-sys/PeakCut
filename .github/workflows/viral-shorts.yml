@@ -2,7 +2,7 @@ name: Viral Shorts Auto-Clipper
 
 on:
   schedule:
-    - cron: "0 */4 * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -66,5 +66,5 @@ jobs:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           CLOUD_SLICE_SEC: "420"
-          CLOUD_MAX_CLIPS: "3"
+          CLOUD_MAX_CLIPS: "2"
         run: python cloud_runner.py
