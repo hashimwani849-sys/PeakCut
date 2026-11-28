@@ -114,15 +114,17 @@ def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, en
             stream_url = info.get("url")
         if stream_url:
             subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{start:.1f}", "-t", f"{dur:.1f}",
+                ["ffmpeg", "-y", "-loglevel", "error", "-rw_timeout", "15000000",
+                 "-ss", f"{start:.1f}", "-t", f"{dur:.1f}",
                  "-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)],
                 check=True,
-                timeout=240,
+                timeout=180,
             )
             if out.is_file() and out.stat().st_size > 100_000:
                 return out
     except Exception as e:  # noqa: BLE001
         print(f"[WARN] Fast slice copy failed ({e}); falling back to media.download_section", flush=True)
+    out.unlink(missing_ok=True)
     return media.download_section(vod_url, out_dir, stem, start, end, height=720)
 
 
