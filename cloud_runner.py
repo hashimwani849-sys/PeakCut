@@ -15,9 +15,10 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
 import yt_dlp
 
-from studio import accounts, ai, auth, brain, config, ctx, db, discover, fetch_model, jobs, media, render
+from studio import accounts, ai, auth, brain, config, ctx, db, discover, fetch_model, jobs, media, render, transcribe
 
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -95,8 +96,8 @@ def stage_clip(clip_path: Path, title: str, desc: str, tags: list, streamer: str
     return dst_mp4
 
 
-def pick_viral_twitch_slice(seen: dict) -> dict | None:
-    """Find a top live English gaming streamer and pick an unused 20m VOD slice."""
+def pick_viral_twitch_slice(seen: dict, slice_sec: int = SLICE_SEC, min_span: float = 300.0, key_prefix: str = "") -> dict | None:
+    """Find a top live English gaming streamer and pick an unused VOD slice."""
     seen_set = set(seen.get("slices", []))
     streams = []
     for fn in (lambda: discover.top_live("en", "gaming"), discover.game_live):
@@ -136,12 +137,12 @@ def pick_viral_twitch_slice(seen: dict) -> dict | None:
             vid = vod.get("id") or ""
             dur = float(vod.get("duration") or 0)
             vurl = vod.get("url") or (f"https://www.twitch.tv/videos/{vid.lstrip('v')}" if vid else "")
-            if not vurl or dur < 300:
+            if not vurl or dur < min_span:
                 continue
-            start = 600.0 if dur > SLICE_SEC + 900 else 0.0
-            while start + 300 <= dur:
-                end = min(dur, start + SLICE_SEC)
-                key = f"{vid}:{int(start)}"
+            start = 600.0 if dur > slice_sec + 900 else 0.0
+            while start + min_span <= dur:
+                end = min(dur, start + slice_sec)
+                key = f"{key_prefix}{vid}:{int(start)}"
                 if key not in seen_set:
                     return {
                         "key": key,
@@ -153,11 +154,11 @@ def pick_viral_twitch_slice(seen: dict) -> dict | None:
                         "start": start,
                         "end": end,
                     }
-                start += SLICE_SEC
+                start += slice_sec
     return None
 
 
-def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, end: float) -> Path:
+def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, end: float, timeout_sec: int = 180) -> Path:
     """Download a VOD slice quickly via direct HLS m3u8 stream-copy (avoids slow yt-dlp download_ranges)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"{stem}.mp4"
@@ -172,7 +173,7 @@ def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, en
                  "-ss", f"{start:.1f}", "-t", f"{dur:.1f}",
                  "-i", stream_url, "-c", "copy", "-bsf:a", "aac_adtstoasc", str(out)],
                 check=True,
-                timeout=180,
+                timeout=timeout_sec,
             )
             if out.is_file() and out.stat().st_size > 100_000:
                 return out
@@ -263,6 +264,126 @@ def render_slice_into_queue(seen: dict) -> int:
     return staged
 
 
+def _transcript_bins(words: list, step: float = 15.0) -> str:
+    """Group word timestamps into compact timecoded lines for long-form AI packaging."""
+    lines, cur_t, cur_w = [], -1.0, []
+    for w in words:
+        t = float(w.get("s", 0))
+        if cur_t < 0 or t - cur_t >= step:
+            if cur_w:
+                lines.append(f"[{int(cur_t)}s] {' '.join(cur_w)}")
+            cur_t, cur_w = t, [str(w.get("w", "")).strip()]
+        else:
+            cur_w.append(str(w.get("w", "")).strip())
+    if cur_w:
+        lines.append(f"[{int(cur_t)}s] {' '.join(cur_w)}")
+    return "\n".join(lines[:120])
+
+
+def publish_long_video(acc: dict, seen: dict) -> int:
+    """Download an 18m viral gaming segment, package via Gemini + thumbnail, and upload as a 10-18m 16:9 video."""
+    pick = pick_viral_twitch_slice(seen, slice_sec=1140, min_span=720, key_prefix="long:")
+    if not pick:
+        print("[NONE] No 12-19m Twitch VOD slice found.", flush=True)
+        return 1
+
+    print(f"[PICK-LONG] {pick['streamer']} ({pick['viewers']:,} viewers, {pick['game']}) | "
+          f"{pick['vod_url']} [{pick['start']:.0f}s - {pick['end']:.0f}s]", flush=True)
+
+    work_dir = config.TMP_DIR / "cloud_long"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    slice_path = download_fast_slice(
+        pick["vod_url"], work_dir, f"long_{int(time.time())}", pick["start"], pick["end"], timeout_sec=480
+    )
+    dur = float(media.probe(slice_path)["duration"] or 0)
+    print(f"[DOWNLOADED-LONG] {slice_path.name} ({slice_path.stat().st_size / (1024*1024):.1f} MB, {dur:.0f}s)", flush=True)
+
+    wav = work_dir / "long.wav"
+    media.extract_audio(slice_path, wav)
+    audio = media.load_audio(wav)
+    wav.unlink(missing_ok=True)
+    words = transcribe.transcribe(audio)
+    transcript = _transcript_bins(words)
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "start_sec": {"type": "number"},
+            "end_sec": {"type": "number"},
+            "thumb_sec": {"type": "number"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["start_sec", "end_sec", "thumb_sec", "title", "description", "tags"],
+    }
+    prompt = (
+        f"You are packaging a 10 to 18 minute 16:9 YouTube gaming video from {pick['streamer']} playing {pick['game']}.\n"
+        f"Stream title: {pick['title']}\nTotal raw duration: {dur:.0f}s.\n"
+        "Pick the cleanest continuous 600s to 1050s (10-17.5 min) story/gameplay arc (start_sec, end_sec) and the best "
+        "single peak action second inside it (thumb_sec) for a 16:9 thumbnail.\n"
+        "Write an irresistible, honest YouTube gaming title (<= 70 chars naming the streamer & game), a concise SEO "
+        "description with 3-5 chapter timestamps starting from 0:00, and up to 12 tags.\n\nTranscript:\n" + transcript
+    )
+    try:
+        ans, _, _ = ai.call(ai.models()[0], prompt, schema, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] Gemini long packaging failed ({e}); using fallback metadata.", flush=True)
+        ans = {}
+
+    s_sec = max(0.0, float(ans.get("start_sec") or 0.0))
+    e_sec = min(dur, float(ans.get("end_sec") or min(dur, s_sec + 960.0)))
+    if e_sec - s_sec < 600.0 or e_sec - s_sec > 1140.0:
+        s_sec = 0.0
+        e_sec = min(dur, 960.0)
+    t_sec = min(max(s_sec + 10.0, float(ans.get("thumb_sec") or (s_sec + (e_sec - s_sec) * 0.4))), max(s_sec + 1.0, e_sec - 2.0))
+
+    title = (ans.get("title") or f"{pick['streamer']}'s Craziest {pick['game']} Highlights!")[:95]
+    desc = (ans.get("description") or f"{pick['streamer']} playing {pick['game']}.\n\n#{pick['game'].replace(' ', '')} #Gaming").strip()
+    tags = [str(t) for t in (ans.get("tags") or [pick["streamer"], pick["game"], "gaming highlights"])][:15]
+
+    out_mp4 = work_dir / f"publish_{int(time.time())}.mp4"
+    thumb_jpg = work_dir / "thumb.jpg"
+    span_sec = max(600.0, e_sec - s_sec)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", f"{s_sec:.2f}", "-t", f"{span_sec:.2f}",
+         "-i", str(slice_path), "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
+        check=True,
+        timeout=180,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-ss", f"{t_sec:.2f}", "-i", str(slice_path),
+         "-frames:v", "1", "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+         "-q:v", "2", str(thumb_jpg)],
+        check=True,
+        timeout=60,
+    )
+
+    print(f"[UPLOAD-LONG] Uploading ({(e_sec - s_sec)/60:.1f} min): '{title}'...", flush=True)
+    rid, _ = accounts.youtube_upload(acc, out_mp4, title, desc, tags, "public")
+    watch_url = f"https://www.youtube.com/watch?v={rid}"
+    print(f"[LIVE-LONG] -> {watch_url} (id={rid})", flush=True)
+
+    try:
+        tok = accounts._yt_token(acc)
+        r = httpx.post(
+            "https://www.googleapis.com/upload/youtube/v3/thumbnails/set",
+            params={"videoId": rid},
+            content=thumb_jpg.read_bytes(),
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "image/jpeg"},
+            timeout=60,
+        )
+        print(f"[THUMB] status={r.status_code}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] Custom thumbnail skipped: {e}", flush=True)
+
+    seen["slices"].append(pick["key"])
+    save_seen(seen)
+    for p in (slice_path, out_mp4, thumb_jpg):
+        p.unlink(missing_ok=True)
+    return 0
+
+
 def main() -> int:
     db.init()
     render.install_fonts()
@@ -279,6 +400,10 @@ def main() -> int:
             return 1
         acc = yt_accs[0]
         seen = load_seen()
+        if RUN_MODE == "long_video":
+            print(f"[INIT] AI={ai.label()} ({ai.models()[0]}) | YouTube={acc['name']} ({acc['id']}) | mode=long_video", flush=True)
+            return publish_long_video(acc, seen)
+
         day = today_ist()
         if acc.get("id") == SEED_ACCOUNT_ID and SEED_DAY not in seen["uploads_by_day"]:
             seen["uploads_by_day"][SEED_DAY] = SEED_COUNT
