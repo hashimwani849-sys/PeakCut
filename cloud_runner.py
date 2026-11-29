@@ -36,6 +36,11 @@ SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
 SEED_DAY = "2026-11-28"
 SEED_COUNT = 2
 TOURNAMENT_LOGINS = {"pgl", "esl_csgo", "eslcs", "valorant", "riotgames", "blastpremier"}
+HIGH_CTR_GAMES = {
+    "grand theft auto vi", "grand theft auto v", "escape from tarkov", "arc raiders",
+    "valorant", "counter-strike", "apex legends", "halo infinite", "call of duty",
+    "fortnite", "marvel rivals", "minecraft",
+}
 
 
 def today_ist() -> str:
@@ -106,12 +111,13 @@ def pick_viral_twitch_slice(seen: dict, slice_sec: int = SLICE_SEC, min_span: fl
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] discover failed: {e}", flush=True)
 
-    # Prefer English solo streamers first, then highest live viewer count
+    # Prefer English high-CTR gaming solo streamers first, then highest live viewer count
     streams = [s for s in streams if isinstance(s, dict) and (s.get("channels") or {}).get("twitch")]
     streams.sort(
         key=lambda s: (
             s.get("lang") == "en",
             s["channels"]["twitch"].rstrip("/").split("/")[-1].lower() not in TOURNAMENT_LOGINS,
+            (s.get("game") or "").strip().lower() in HIGH_CTR_GAMES,
             int(s.get("viewers") or 0),
         ),
         reverse=True,
@@ -280,8 +286,44 @@ def _transcript_bins(words: list, step: float = 15.0) -> str:
     return "\n".join(lines[:120])
 
 
+def enhance_thumbnail(thumb_jpg: Path, text: str) -> None:
+    """Boost visual pop and burn a bold 2-3 word YouTube CTR hook onto the 1280x720 thumbnail."""
+    hook = " ".join(str(text or "").strip().upper().split()[:4])
+    if not hook or not thumb_jpg.is_file():
+        return
+    try:
+        from PIL import Image, ImageDraw, ImageEnhance, ImageFont
+        im = Image.open(thumb_jpg).convert("RGBA")
+        rgb = ImageEnhance.Color(im.convert("RGB")).enhance(1.18)
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
+        im = rgb.convert("RGBA")
+        # Subtle bottom gradient scrim so bold yellow text pops over bright gameplay
+        overlay = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay)
+        for y in range(440, 720):
+            alpha = int(175 * ((y - 440) / 280))
+            odraw.line([(0, y), (1280, y)], fill=(0, 0, 0, alpha))
+        im = Image.alpha_composite(im, overlay)
+        font_path = Path(__file__).resolve().parent / "studio" / "fonts" / "Anton-Regular.ttf"
+        font = ImageFont.truetype(str(font_path), 124) if font_path.is_file() else ImageFont.load_default()
+        draw = ImageDraw.Draw(im)
+        bbox = draw.textbbox((0, 0), hook, font=font, stroke_width=10)
+        tw = bbox[2] - bbox[0]
+        x = max(48, (1280 - tw) // 2)
+        y = 530
+        draw.text((x, y), hook, font=font, fill=(255, 232, 0, 255), stroke_width=10, stroke_fill=(0, 0, 0, 255))
+        im.convert("RGB").save(thumb_jpg, format="JPEG", quality=92)
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] Thumbnail text overlay skipped: {e}", flush=True)
+
+
+def _fmt_ts(sec: float) -> str:
+    m, s = divmod(int(max(0.0, sec)), 60)
+    return f"{m}:{s:02d}"
+
+
 def publish_long_video(acc: dict, seen: dict) -> int:
-    """Download an 18m viral gaming segment, package via Gemini + thumbnail, and upload as a 10-18m 16:9 video."""
+    """Download an 19m viral gaming segment, compile top 4-6 action moments into an 8-14m high-retention 16:9 video."""
     pick = pick_viral_twitch_slice(seen, slice_sec=1140, min_span=720, key_prefix="long:")
     if not pick:
         print("[NONE] No 12-19m Twitch VOD slice found.", flush=True)
@@ -308,22 +350,34 @@ def publish_long_video(acc: dict, seen: dict) -> int:
     schema = {
         "type": "object",
         "properties": {
-            "start_sec": {"type": "number"},
-            "end_sec": {"type": "number"},
+            "moments": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start_sec": {"type": "number"},
+                        "end_sec": {"type": "number"},
+                        "label": {"type": "string"},
+                    },
+                    "required": ["start_sec", "end_sec", "label"],
+                },
+            },
             "thumb_sec": {"type": "number"},
+            "thumb_text": {"type": "string"},
             "title": {"type": "string"},
             "description": {"type": "string"},
             "tags": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["start_sec", "end_sec", "thumb_sec", "title", "description", "tags"],
+        "required": ["moments", "thumb_sec", "thumb_text", "title", "description", "tags"],
     }
     prompt = (
-        f"You are packaging a 10 to 18 minute 16:9 YouTube gaming video from {pick['streamer']} playing {pick['game']}.\n"
+        f"You are editing a high-retention 8.5 to 14 minute YouTube gaming compilation from {pick['streamer']} playing {pick['game']}.\n"
         f"Stream title: {pick['title']}\nTotal raw duration: {dur:.0f}s.\n"
-        "Pick the cleanest continuous 600s to 1050s (10-17.5 min) story/gameplay arc (start_sec, end_sec) and the best "
-        "single peak action second inside it (thumb_sec) for a 16:9 thumbnail.\n"
-        "Write an irresistible, honest YouTube gaming title (<= 70 chars naming the streamer & game), a concise SEO "
-        "description with 3-5 chapter timestamps starting from 0:00, and up to 12 tags.\n\nTranscript:\n" + transcript
+        "Select 4 to 6 non-overlapping peak action/funny segments (each 75s to 210s, ordered to hook viewers in the first 10s, "
+        "total combined runtime strictly 510s to 840s) with short chapter labels.\n"
+        "Also pick thumb_sec (best visual moment inside one of those segments), thumb_text (2-3 punchy CAPS words like 'HE LOST IT' "
+        "or 'INSANE CLUTCH'), a clickable honest YouTube title (<= 68 chars naming streamer & game), description, and 12 tags.\n\n"
+        "Transcript:\n" + transcript
     )
     try:
         ans, _, _ = ai.call(ai.models()[0], prompt, schema, timeout=60)
@@ -331,26 +385,63 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         print(f"[WARN] Gemini long packaging failed ({e}); using fallback metadata.", flush=True)
         ans = {}
 
-    s_sec = max(0.0, float(ans.get("start_sec") or 0.0))
-    e_sec = min(dur, float(ans.get("end_sec") or min(dur, s_sec + 960.0)))
-    if e_sec - s_sec < 600.0 or e_sec - s_sec > 1140.0:
-        s_sec = 0.0
-        e_sec = min(dur, 960.0)
-    t_sec = min(max(s_sec + 10.0, float(ans.get("thumb_sec") or (s_sec + (e_sec - s_sec) * 0.4))), max(s_sec + 1.0, e_sec - 2.0))
+    segments = []
+    for m in ans.get("moments") or []:
+        ms = max(0.0, float(m.get("start_sec") or 0.0))
+        me = min(dur, float(m.get("end_sec") or 0.0))
+        if me - ms >= 45.0:
+            segments.append((ms, me, str(m.get("label") or "Highlight").strip()[:60]))
+    total_seg = sum(me - ms for ms, me, _ in segments)
+    if len(segments) < 2 or total_seg < 480.0 or total_seg > 960.0:
+        span = min(dur, 660.0) if dur >= 500.0 else dur
+        segments = [(0.0, span, "Best Moments")]
+        total_seg = span
 
-    title = (ans.get("title") or f"{pick['streamer']}'s Craziest {pick['game']} Highlights!")[:95]
-    desc = (ans.get("description") or f"{pick['streamer']} playing {pick['game']}.\n\n#{pick['game'].replace(' ', '')} #Gaming").strip()
+    t_sec = min(max(segments[0][0] + 5.0, float(ans.get("thumb_sec") or (segments[0][0] + 20.0))), max(1.0, dur - 2.0))
+    title = (ans.get("title") or f"{pick['streamer']}'s Craziest {pick['game']} Moments!")[:95]
     tags = [str(t) for t in (ans.get("tags") or [pick["streamer"], pick["game"], "gaming highlights"])][:15]
 
     out_mp4 = work_dir / f"publish_{int(time.time())}.mp4"
     thumb_jpg = work_dir / "thumb.jpg"
-    span_sec = max(600.0, e_sec - s_sec)
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-ss", f"{s_sec:.2f}", "-t", f"{span_sec:.2f}",
-         "-i", str(slice_path), "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
-        check=True,
-        timeout=180,
-    )
+    part_files = []
+    chapters = []
+    cursor = 0.0
+    if len(segments) == 1:
+        s0, e0, lbl0 = segments[0]
+        chapters.append(f"0:00 {lbl0}")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-ss", f"{s0:.2f}", "-t", f"{max(60.0, e0 - s0):.2f}",
+             "-i", str(slice_path), "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
+            check=True,
+            timeout=180,
+        )
+    else:
+        for idx, (ms, me, lbl) in enumerate(segments):
+            part = work_dir / f"part_{idx}.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", f"{ms:.2f}", "-t", f"{me - ms:.2f}",
+                 "-i", str(slice_path), "-c", "copy", str(part)],
+                check=True,
+                timeout=120,
+            )
+            part_files.append(part)
+            chapters.append(f"{_fmt_ts(cursor)} {lbl}")
+            cursor += me - ms
+        concat_txt = work_dir / "concat.txt"
+        concat_txt.write_text("\n".join(f"file '{p}'" for p in part_files), encoding="utf-8")
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+             "-c", "copy", "-movflags", "+faststart", str(out_mp4)],
+            check=True,
+            timeout=180,
+        )
+        concat_txt.unlink(missing_ok=True)
+        for p in part_files:
+            p.unlink(missing_ok=True)
+
+    base_desc = (ans.get("description") or f"{pick['streamer']} playing {pick['game']}.").strip()
+    desc = f"{base_desc}\n\nChapters:\n" + "\n".join(chapters) + f"\n\n#{pick['game'].replace(' ', '')} #Gaming"
+
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{t_sec:.2f}", "-i", str(slice_path),
          "-frames:v", "1", "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
@@ -358,9 +449,10 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         check=True,
         timeout=60,
     )
+    enhance_thumbnail(thumb_jpg, ans.get("thumb_text") or "CRAZY MOMENT")
 
-    print(f"[UPLOAD-LONG] Uploading ({(e_sec - s_sec)/60:.1f} min): '{title}'...", flush=True)
-    rid, _ = accounts.youtube_upload(acc, out_mp4, title, desc, tags, "public")
+    print(f"[UPLOAD-LONG] Uploading ({total_seg/60:.1f} min, {len(segments)} parts): '{title}'...", flush=True)
+    rid, _ = accounts.youtube_upload(acc, out_mp4, title, desc[:4900], tags, "public")
     watch_url = f"https://www.youtube.com/watch?v={rid}"
     print(f"[LIVE-LONG] -> {watch_url} (id={rid})", flush=True)
 

@@ -1,0 +1,70 @@
+name: Viral Long Gaming Compilation
+
+on:
+  schedule:
+    - cron: "30 14 * * 0,3"
+  workflow_dispatch:
+
+concurrency:
+  group: peakcut-viral-shorts
+  cancel-in-progress: false
+
+jobs:
+  compile-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg bzip2 fonts-noto-core fonts-noto-color-emoji
+
+      - name: Cache Python packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Cache speech model and seen state
+        uses: actions/cache@v4
+        with:
+          path: |
+            runner_data/models
+            runner_data/cloud_seen.json
+            runner_data/cloud_queue
+          key: peakcut-state-v1-${{ github.run_id }}
+          restore-keys: |
+            peakcut-state-v1-
+
+      - name: Restore YouTube account credentials
+        env:
+          YT_ACCOUNTS_JSON: ${{ secrets.YT_ACCOUNTS_JSON }}
+        run: |
+          mkdir -p runner_data/users/u_local/accounts
+          printf '%s' "$YT_ACCOUNTS_JSON" > runner_data/users/u_local/accounts/accounts.json
+
+      - name: Compile 8-14m viral gaming highlights and upload
+        env:
+          PEAKCUT_DATA: ${{ github.workspace }}/runner_data
+          PEAKCUT_ASR_COPIES: "1"
+          PEAKCUT_ASR_THREADS: "2"
+          PEAKCUT_JOB_WORKERS: "1"
+          PEAKCUT_AI_PROVIDER: "gemini"
+          PEAKCUT_AI_MODELS: "gemini-3.6-flash,gemini-3.5-flash,gemini-flash-lite-latest,gemini-3.1-flash-lite"
+          PEAKCUT_AI_KEY: ${{ secrets.PEAKCUT_AI_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          CLOUD_MODE: "long_video"
+        run: python cloud_runner.py
