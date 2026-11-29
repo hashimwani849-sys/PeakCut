@@ -25,8 +25,10 @@ SEEN_FILE = config.DATA_DIR / "cloud_seen.json"
 QUEUE_DIR = config.DATA_DIR / "cloud_queue"
 SLICE_SEC = int(os.environ.get("CLOUD_SLICE_SEC", "420"))    # 7-minute highlight slice
 MAX_CLIPS = int(os.environ.get("CLOUD_MAX_CLIPS", "2"))
+MIN_LEN = int(os.environ.get("CLOUD_MIN_LEN", "15"))
+MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "35"))
 MAX_DAILY_UPLOADS = int(os.environ.get("CLOUD_MAX_DAILY_UPLOADS", "4"))
-BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "2"))
+BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "1"))
 TARGET_BUFFER = int(os.environ.get("CLOUD_TARGET_BUFFER", "6"))
 RUN_MODE = os.environ.get("CLOUD_MODE", "auto").strip().lower() or "auto"
 SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
@@ -221,8 +223,8 @@ def render_slice_into_queue(seen: dict) -> int:
 
     opts = {
         "max_clips": MAX_CLIPS,
-        "min_len": 20,
-        "max_len": 58,
+        "min_len": MIN_LEN,
+        "max_len": MAX_LEN,
         "style": "bounce",
         "layout": "blur",
         "quality": 720,
