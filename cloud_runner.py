@@ -30,6 +30,7 @@ MIN_LEN = int(os.environ.get("CLOUD_MIN_LEN", "15"))
 MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "35"))
 MAX_DAILY_UPLOADS = int(os.environ.get("CLOUD_MAX_DAILY_UPLOADS", "4"))
 BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "1"))
+MIN_UPLOAD_GAP_SEC = int(os.environ.get("CLOUD_MIN_UPLOAD_GAP_SEC", "12600"))
 TARGET_BUFFER = int(os.environ.get("CLOUD_TARGET_BUFFER", "6"))
 RUN_MODE = os.environ.get("CLOUD_MODE", "auto").strip().lower() or "auto"
 SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
@@ -189,16 +190,39 @@ def download_fast_slice(vod_url: str, out_dir: Path, stem: str, start: float, en
     return media.download_section(vod_url, out_dir, stem, start, end, height=720)
 
 
+def upload_cooldown_left(seen: dict) -> int:
+    """Seconds left before next YouTube upload is allowed (prevents back-to-back burst throttling)."""
+    last = float(seen.get("last_upload_ts") or 0.0)
+    if last <= 0 or MIN_UPLOAD_GAP_SEC <= 0:
+        return 0
+    return max(0, int(last + MIN_UPLOAD_GAP_SEC - time.time()))
+
+
 def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
-    """Upload up to `limit` staged clips from cloud_queue to YouTube, updating daily counts immediately."""
+    """Upload up to `limit` staged clips from cloud_queue to YouTube, honoring cooldown and updating state."""
     if limit <= 0:
         return 0
+    wait_sec = upload_cooldown_left(seen)
+    if wait_sec > 0:
+        print(f"[COOLDOWN] Skipping Short upload ({wait_sec // 60}m remaining in 3.5h spacing window).", flush=True)
+        return 0
+    queued = list_queued_clips()
+    # Prefer clips naming top creator (e.g., ohnePixel) + GTA first
+    def _rank_item(pair):
+        meta = json.loads(pair[1].read_text(encoding="utf-8"))
+        text = f"{meta.get('streamer', '')} {meta.get('title', '')}".lower()
+        return ("ohnepixel" in text, "gta" in text, pair[0].name)
+    queued.sort(key=_rank_item, reverse=True)
+
     uploaded = 0
-    for mp4, meta_file in list_queued_clips():
-        if uploaded >= limit:
+    for mp4, meta_file in queued:
+        if uploaded >= limit or upload_cooldown_left(seen) > 0:
             break
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        title = meta.get("title") or "Gaming Highlight"
+        title = (meta.get("title") or "Gaming Highlight").strip()
+        streamer = (meta.get("streamer") or "").strip()
+        if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 75:
+            title = f"{streamer}: {title}"
         desc = meta.get("description") or "#Shorts"
         tags = meta.get("tags") or []
         print(f"[UPLOAD] Uploading {mp4.name}: '{title}'...", flush=True)
@@ -207,6 +231,7 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
         mp4.unlink(missing_ok=True)
         meta_file.unlink(missing_ok=True)
         seen["uploads_by_day"][day] = int(seen["uploads_by_day"].get(day, 0)) + 1
+        seen["last_upload_ts"] = time.time()
         save_seen(seen)
         uploaded += 1
     return uploaded
@@ -470,6 +495,7 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         print(f"[WARN] Custom thumbnail skipped: {e}", flush=True)
 
     seen["slices"].append(pick["key"])
+    seen["last_upload_ts"] = time.time()
     save_seen(seen)
     for p in (slice_path, out_mp4, thumb_jpg):
         p.unlink(missing_ok=True)
@@ -494,6 +520,10 @@ def main() -> int:
         seen = load_seen()
         if RUN_MODE == "long_video":
             print(f"[INIT] AI={ai.label()} ({ai.models()[0]}) | YouTube={acc['name']} ({acc['id']}) | mode=long_video", flush=True)
+            wait_sec = upload_cooldown_left(seen)
+            if wait_sec > 0:
+                print(f"[COOLDOWN] Skipping long upload ({wait_sec // 60}m remaining in 3.5h spacing window).", flush=True)
+                return 0
             return publish_long_video(acc, seen)
 
         day = today_ist()
