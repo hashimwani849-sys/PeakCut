@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run mode: auto (publish today's quota + buffer tomorrow), prepare_only (render & stage only), or publish_only"
+        description: "Run mode: auto, prepare_only, publish_only, prepare_hero, or long_video"
         required: false
         default: "auto"
         type: choice
@@ -14,7 +14,13 @@ on:
           - auto
           - prepare_only
           - publish_only
+          - prepare_hero
           - long_video
+      target_day:
+        description: "Optional YYYY-MM-DD IST earliest upload date for prepare_hero"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: peakcut-viral-shorts
@@ -85,4 +91,5 @@ jobs:
           CLOUD_BATCH_UPLOADS: "1"
           CLOUD_TARGET_BUFFER: "6"
           CLOUD_MODE: ${{ github.event.inputs.mode || 'auto' }}
+          CLOUD_TARGET_DAY: ${{ github.event.inputs.target_day || '' }}
         run: python cloud_runner.py

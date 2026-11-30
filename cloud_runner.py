@@ -5,7 +5,7 @@ Hunts a trending gaming VOD segment (Twitch), runs PeakCut + Gemini AI to pick
 and render viral vertical Shorts, and uploads them directly to the connected
 YouTube account.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import shutil
@@ -33,6 +33,11 @@ BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "1"))
 MIN_UPLOAD_GAP_SEC = int(os.environ.get("CLOUD_MIN_UPLOAD_GAP_SEC", "12600"))
 TARGET_BUFFER = int(os.environ.get("CLOUD_TARGET_BUFFER", "6"))
 RUN_MODE = os.environ.get("CLOUD_MODE", "auto").strip().lower() or "auto"
+TARGET_DAY = os.environ.get("CLOUD_TARGET_DAY", "").strip()
+HERO_CREATORS = (
+    "kaicenat", "ohnepixel", "caseoh_", "jynxzi", "ishowspeed",
+    "fanum", "duke", "zackrawrr", "stableronaldo", "xqc", "tenz",
+)
 SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
 SEED_DAY = "2026-11-28"
 SEED_COUNT = 2
@@ -40,7 +45,7 @@ TOURNAMENT_LOGINS = {"pgl", "esl_csgo", "eslcs", "valorant", "riotgames", "blast
 HIGH_CTR_GAMES = {
     "grand theft auto vi", "grand theft auto v", "escape from tarkov", "arc raiders",
     "valorant", "counter-strike", "apex legends", "halo infinite", "call of duty",
-    "fortnite", "marvel rivals", "minecraft",
+    "fortnite", "marvel rivals", "minecraft", "rainbow six siege",
 }
 
 
@@ -85,20 +90,23 @@ def list_queued_clips() -> list[tuple[Path, Path]]:
     return items
 
 
-def stage_clip(clip_path: Path, title: str, desc: str, tags: list, streamer: str) -> Path:
+def stage_clip(clip_path: Path, title: str, desc: str, tags: list, streamer: str, extra: dict | None = None) -> Path:
     """Move a rendered Short and its upload metadata into the persistent cloud queue."""
     QUEUE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = f"{int(time.time() * 1000)}_{clip_path.stem}"
     dst_mp4 = QUEUE_DIR / f"{stamp}.mp4"
     dst_meta = QUEUE_DIR / f"{stamp}.json"
     shutil.move(str(clip_path), str(dst_mp4))
-    dst_meta.write_text(json.dumps({
+    payload = {
         "title": title,
         "description": desc,
         "tags": tags,
         "streamer": streamer,
         "staged_ist": datetime.now(IST).isoformat(timespec="seconds"),
-    }, indent=2), encoding="utf-8")
+    }
+    if extra:
+        payload.update(extra)
+    dst_meta.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return dst_mp4
 
 
@@ -207,18 +215,25 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
         print(f"[COOLDOWN] Skipping Short upload ({wait_sec // 60}m remaining in 3.5h spacing window).", flush=True)
         return 0
     queued = list_queued_clips()
-    # Prefer clips naming top creator (e.g., ohnePixel) + GTA first
-    def _rank_item(pair):
+    # Skip clips scheduled for a future IST date, and prioritize Hero + ohnePixel/GTA first
+    eligible = []
+    for pair in queued:
         meta = json.loads(pair[1].read_text(encoding="utf-8"))
+        after_day = str(meta.get("publish_after_ist") or "").strip()
+        if after_day and after_day > day:
+            continue
+        eligible.append((pair, meta))
+
+    def _rank_item(item):
+        pair, meta = item
         text = f"{meta.get('streamer', '')} {meta.get('title', '')}".lower()
-        return ("ohnepixel" in text, "gta" in text, pair[0].name)
-    queued.sort(key=_rank_item, reverse=True)
+        return (int(meta.get("priority", 0)), "ohnepixel" in text or "kaicenat" in text, "gta" in text, pair[0].name)
+    eligible.sort(key=_rank_item, reverse=True)
 
     uploaded = 0
-    for mp4, meta_file in queued:
+    for (mp4, meta_file), meta in eligible:
         if uploaded >= limit or upload_cooldown_left(seen) > 0:
             break
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
         title = (meta.get("title") or "Gaming Highlight").strip()
         streamer = (meta.get("streamer") or "").strip()
         if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 75:
@@ -502,6 +517,131 @@ def publish_long_video(acc: dict, seen: dict) -> int:
     return 0
 
 
+def pick_hero_twitch_clip(seen: dict) -> dict | None:
+    """Find the single highest-view-count 15-38s viral gaming Twitch clip from the past week."""
+    seen_set = set(seen.get("slices", []))
+    q = """query($login: String!, $period: ClipsPeriod!) {
+      user(login: $login) {
+        displayName
+        clips(first: 10, criteria: { period: $period }) {
+          edges { node { id title viewCount durationSeconds url game { name } } }
+        }
+      }
+    }"""
+    candidates = []
+    for login in HERO_CREATORS:
+        try:
+            r = httpx.post(
+                "https://gql.twitch.tv/gql",
+                headers={"Client-Id": "kimne78kx3ncx6brgo4mv6wki5h1ko"},
+                json={"query": q, "variables": {"login": login, "period": "LAST_WEEK"}},
+                timeout=15,
+            ).json()
+            u = (r.get("data") or {}).get("user") or {}
+            sname = u.get("displayName") or login
+            for e in ((u.get("clips") or {}).get("edges") or []):
+                n = e.get("node") or {}
+                cid = n.get("id") or ""
+                dur = float(n.get("durationSeconds") or 0)
+                game = ((n.get("game") or {}).get("name") or "").strip()
+                views = int(n.get("viewCount") or 0)
+                key = f"clip:{cid}"
+                if not cid or key in seen_set or not (15.0 <= dur <= 38.0):
+                    continue
+                if game.lower() not in HIGH_CTR_GAMES:
+                    continue
+                candidates.append({
+                    "key": key,
+                    "streamer": sname,
+                    "game": game,
+                    "title": n.get("title") or "",
+                    "url": n.get("url") or "",
+                    "views": views,
+                    "dur": dur,
+                })
+        except Exception as e:  # noqa: BLE001
+            print(f"[WARN] Hero clip lookup failed for {login}: {e}", flush=True)
+    candidates.sort(key=lambda c: c["views"], reverse=True)
+    return candidates[0] if candidates else None
+
+
+def prepare_hero_clip(seen: dict, target_day: str) -> int:
+    """Download the #1 proven viral Twitch gaming clip, render 9:16 bounce Short, and hold until target_day."""
+    pick = pick_hero_twitch_clip(seen)
+    if not pick:
+        print("[NONE] No eligible viral Twitch clip found.", flush=True)
+        return 1
+
+    print(f"[PICK-HERO] {pick['streamer']} | {pick['views']:,} Twitch views | {pick['dur']:.0f}s | {pick['game']} | {pick['url']}", flush=True)
+    work_dir = config.TMP_DIR / "cloud_hero"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    src = work_dir / "raw.mp4"
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=1080]/best", "outtmpl": str(src)}) as ydl:
+        ydl.download([pick["url"]])
+
+    info = media.probe(src)
+    dur = float(info["duration"] or pick["dur"])
+    wav = work_dir / "hero.wav"
+    media.extract_audio(src, wav)
+    audio = media.load_audio(wav)
+    wav.unlink(missing_ok=True)
+    words = transcribe.transcribe(audio)
+    try:
+        words = brain.fix_heard(words, "", f"{pick['streamer']} {pick['game']} {pick['title']}")
+    except Exception:  # noqa: BLE001
+        pass
+
+    spoken = " ".join(w.get("w", "") for w in words).strip()
+    schema = {
+        "type": "object",
+        "properties": {
+            "hook": {"type": "string"},
+            "title": {"type": "string"},
+            "description": {"type": "string"},
+            "highlight_words": {"type": "array", "items": {"type": "string"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["hook", "title", "description", "highlight_words", "tags"],
+    }
+    prompt = (
+        f"Package a viral YouTube Short (<60 chars title, instant hook) from {pick['streamer']} playing {pick['game']}.\n"
+        f"Twitch clip title: {pick['title']} ({pick['views']:,} views on Twitch).\nTranscript: {spoken}\n"
+        "Return: hook (2-4 bold CAPS words shown on video top banner, e.g. 'NO WAY HE DID THIS'), "
+        "title (<= 58 chars, MUST include streamer & game name with curiosity/payoff), "
+        "description (1-2 punchy lines + #Shorts), highlight_words (3-5 power words from transcript), tags (6-10 tags)."
+    )
+    try:
+        ans, _, _ = ai.call(ai.models()[0], prompt, schema, timeout=45)
+    except Exception as e:  # noqa: BLE001
+        print(f"[WARN] Hero Gemini packaging fallback: {e}", flush=True)
+        ans = {}
+
+    hook = str(ans.get("hook") or f"{pick['streamer'].upper()} WENT WILD")[:45]
+    title = str(ans.get("title") or f"{pick['streamer']} goes viral in {pick['game']}")[:70]
+    desc = str(ans.get("description") or f"{pick['streamer']} in {pick['game']}!\n\n#Shorts").strip()
+    if "#shorts" not in desc.lower():
+        desc += "\n\n#Shorts"
+    tags = [str(t) for t in (ans.get("tags") or [pick["streamer"], pick["game"], "gaming", "shorts"])][:15]
+    hl = [str(w) for w in (ans.get("highlight_words") or [])][:6]
+
+    clip_cfg = {
+        "start": 0.0, "end": dur, "style": "bounce", "layout": "blur",
+        "captions": True, "hook": hook, "highlight_words": hl,
+    }
+    out = render.render_clip(src, work_dir / "out", "hero", clip_cfg, words, info["width"], info["height"])
+    rendered_mp4 = work_dir / "out" / out["file"]
+    dst = stage_clip(
+        rendered_mp4, title, desc, tags, pick["streamer"],
+        extra={"priority": 100, "publish_after_ist": target_day, "twitch_views": pick["views"]},
+    )
+    seen["slices"].append(pick["key"])
+    save_seen(seen)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    print(f"[STAGED-HERO] {dst.name} | publish_after_ist={target_day} | '{title}'", flush=True)
+    return 0
+
+
 def main() -> int:
     db.init()
     render.install_fonts()
@@ -518,6 +658,11 @@ def main() -> int:
             return 1
         acc = yt_accs[0]
         seen = load_seen()
+        if RUN_MODE == "prepare_hero":
+            after_day = TARGET_DAY or (datetime.now(IST) + timedelta(days=1)).strftime("%Y-%m-%d")
+            print(f"[INIT] AI={ai.label()} ({ai.models()[0]}) | YouTube={acc['name']} ({acc['id']}) | mode=prepare_hero | publish_after={after_day}", flush=True)
+            return prepare_hero_clip(seen, after_day)
+
         if RUN_MODE == "long_video":
             print(f"[INIT] AI={ai.label()} ({ai.models()[0]}) | YouTube={acc['name']} ({acc['id']}) | mode=long_video", flush=True)
             wait_sec = upload_cooldown_left(seen)
