@@ -245,7 +245,8 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
         print(f"[LIVE] {mp4.name} -> {url} (id={rid})", flush=True)
         mp4.unlink(missing_ok=True)
         meta_file.unlink(missing_ok=True)
-        seen["uploads_by_day"][day] = int(seen["uploads_by_day"].get(day, 0)) + 1
+        by_day = seen.setdefault("uploads_by_day", {})
+        by_day[day] = int(by_day.get(day, 0)) + 1
         seen["last_upload_ts"] = time.time()
         save_seen(seen)
         uploaded += 1
