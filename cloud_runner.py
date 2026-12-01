@@ -76,6 +76,39 @@ def save_seen(data: dict) -> None:
     tmp.replace(SEEN_FILE)
 
 
+ENGAGEMENT_CTA = "👍 Like this video, 💬 drop a COMMENT below, and 🔔 SUBSCRIBE to NoMercyClips for daily viral gaming moments!"
+
+
+def enrich_upload_meta(title: str, desc: str, tags: list, streamer: str = "", game: str = "", is_short: bool = True) -> tuple[str, list]:
+    """Ensure every upload has a Subscribe/Like/Comment CTA and clean gaming hashtags/tags."""
+    out_desc = (desc or "").strip()
+    if "subscribe" not in out_desc.lower():
+        out_desc = (out_desc + "\n\n" + ENGAGEMENT_CTA).strip()
+    text = f"{title} {game}".lower()
+    hashtags = []
+    if "gta" in text:
+        hashtags.extend(["#GTA6", "#GTA6Gameplay"])
+    elif "valorant" in text:
+        hashtags.extend(["#VALORANT", "#ValorantClips"])
+    elif game:
+        clean_g = "".join(ch for ch in game if ch.isalnum())
+        if clean_g:
+            hashtags.append(f"#{clean_g}")
+    hashtags.extend(["#Gaming", "#GamingHighlights", "#ViralGaming", "#NoMercyClips"])
+    if is_short:
+        hashtags.append("#Shorts")
+    added = [h for h in hashtags if h.lower() not in out_desc.lower()]
+    if added:
+        out_desc = (out_desc + "\n\n" + " ".join(added)).strip()
+
+    base_tags = [str(t) for t in (tags or []) if t]
+    extra_tags = [t for t in (streamer, game, "NoMercyClips", "gaming", "gaming highlights", "viral gaming") if t]
+    if "gta" in text:
+        extra_tags.extend(["gta 6", "gta 6 gameplay"])
+    merged_tags = list(dict.fromkeys(base_tags + extra_tags))[:15]
+    return out_desc[:4900], merged_tags
+
+
 def list_queued_clips() -> list[tuple[Path, Path]]:
     """Return sorted (mp4_path, meta_json_path) pairs ready in cloud_queue."""
     if not QUEUE_DIR.is_dir():
@@ -238,8 +271,13 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
         streamer = (meta.get("streamer") or "").strip()
         if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 75:
             title = f"{streamer}: {title}"
-        desc = meta.get("description") or "#Shorts"
-        tags = meta.get("tags") or []
+        desc, tags = enrich_upload_meta(
+            title,
+            meta.get("description") or "",
+            meta.get("tags") or [],
+            streamer=streamer,
+            is_short=True,
+        )
         print(f"[UPLOAD] Uploading {mp4.name}: '{title}'...", flush=True)
         rid, url = accounts.youtube_upload(acc, mp4, title, desc, tags, "public")
         print(f"[LIVE] {mp4.name} -> {url} (id={rid})", flush=True)
@@ -481,7 +519,8 @@ def publish_long_video(acc: dict, seen: dict) -> int:
             p.unlink(missing_ok=True)
 
     base_desc = (ans.get("description") or f"{pick['streamer']} playing {pick['game']}.").strip()
-    desc = f"{base_desc}\n\nChapters:\n" + "\n".join(chapters) + f"\n\n#{pick['game'].replace(' ', '')} #Gaming"
+    desc = f"{base_desc}\n\nChapters:\n" + "\n".join(chapters)
+    desc, tags = enrich_upload_meta(title, desc, tags, streamer=pick["streamer"], game=pick["game"], is_short=False)
 
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{t_sec:.2f}", "-i", str(slice_path),
