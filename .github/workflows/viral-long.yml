@@ -2,7 +2,7 @@ name: Viral Long Gaming Compilation
 
 on:
   schedule:
-    - cron: "30 14 * * 0,3"
+    - cron: "0 2 * * 0,3"
   workflow_dispatch:
 
 concurrency:
