@@ -77,11 +77,55 @@ def save_seen(data: dict) -> None:
 
 
 ENGAGEMENT_CTA = "👍 Like this video, 💬 drop a COMMENT below, and 🔔 SUBSCRIBE to NoMercyClips for daily viral gaming moments!"
+_VAGUE_TITLE = {
+    "amazing", "incredible", "insane", "crazy", "huge", "massive", "ultimate",
+    "epic", "chaotic", "unbelievable", "mindblowing", "revolutionary", "perfect",
+}
+_PKG_STOP = {
+    "the", "a", "an", "of", "for", "to", "in", "on", "and", "or",
+    "is", "are", "with", "your", "you", "my", "i", "this", "that", "it",
+}
+_THUMB_FALLBACKS = ("HE PANICS", "NO WAY", "WATCH THIS", "GONE WRONG")
+
+
+def lint_package(title: str, thumb_text: str = "", max_chars: int = 44) -> tuple[str, str]:
+    """Enforce yt-package rules: mobile-safe length, <=2 caps words, and <=3 non-duplicate thumb words."""
+    import re
+    clean_words = []
+    caps_kept = 0
+    for w in str(title or "").split():
+        bare = re.sub(r"[^a-z0-9]", "", w.lower())
+        if bare in _VAGUE_TITLE and len(str(title).split()) > 3:
+            continue
+        if len(w) > 2 and w.isupper() and w not in ("GTA", "FPS", "RPG", "IRL", "2026"):
+            caps_kept += 1
+            if caps_kept > 2:
+                w = w.capitalize()
+        clean_words.append(w)
+    out_t = " ".join(clean_words).strip() or str(title or "Gaming Highlight").strip()
+    if len(out_t) > max_chars:
+        cut = out_t[:max_chars].rsplit(" ", 1)[0].rstrip(",:- ")
+        if len(cut) >= 18:
+            out_t = cut
+
+    t_words = set(re.findall(r"[a-z0-9']+", out_t.lower())) - _PKG_STOP
+    thumb_words = [w for w in str(thumb_text or "").upper().split()[:3]]
+    if not thumb_words or any(re.sub(r"[^a-z0-9']", "", w.lower()) in t_words for w in thumb_words):
+        picked = next(
+            (fb for fb in _THUMB_FALLBACKS if not (set(fb.lower().split()) & t_words)),
+            "WATCH THIS",
+        )
+        thumb_words = picked.split()
+    return out_t, " ".join(thumb_words[:3])
 
 
 def enrich_upload_meta(title: str, desc: str, tags: list, streamer: str = "", game: str = "", is_short: bool = True) -> tuple[str, list]:
-    """Ensure every upload has a Subscribe/Like/Comment CTA and clean gaming hashtags/tags."""
+    """Ensure every upload starts with search keywords (yt-seo), has CTA, and clean hashtags/tags."""
     out_desc = (desc or "").strip()
+    lead = " ".join(x for x in (streamer, game) if x).strip()
+    first_line = out_desc.splitlines()[0].lower() if out_desc else ""
+    if lead and (streamer.lower() not in first_line or (game and game.lower() not in first_line)):
+        out_desc = f"{lead} — {title}\n\n{out_desc}".strip()
     if "subscribe" not in out_desc.lower():
         out_desc = (out_desc + "\n\n" + ENGAGEMENT_CTA).strip()
     text = f"{title} {game}".lower()
@@ -269,8 +313,9 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
             break
         title = (meta.get("title") or "Gaming Highlight").strip()
         streamer = (meta.get("streamer") or "").strip()
-        if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 75:
+        if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 44:
             title = f"{streamer}: {title}"
+        title, _ = lint_package(title, max_chars=44)
         desc, tags = enrich_upload_meta(
             title,
             meta.get("description") or "",
@@ -454,8 +499,9 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         f"Stream title: {pick['title']}\nTotal raw duration: {dur:.0f}s.\n"
         "Select 4 to 6 non-overlapping peak action/funny segments (each 75s to 210s, ordered to hook viewers in the first 10s, "
         "total combined runtime strictly 510s to 840s) with short chapter labels.\n"
-        "Also pick thumb_sec (best visual moment inside one of those segments), thumb_text (2-3 punchy CAPS words like 'HE LOST IT' "
-        "or 'INSANE CLUTCH'), a clickable honest YouTube title (<= 68 chars naming streamer & game), description, and 12 tags.\n\n"
+        "Also pick thumb_sec (best visual moment inside one of those segments), thumb_text (MAX 3 punchy CAPS words like 'HE PANICS' "
+        "or 'NO WAY' using DIFFERENT words from title), a clickable mobile-safe YouTube title (STRICTLY <= 40 chars naming streamer & game, "
+        "avoid vague words like crazy/insane/chaotic), search-friendly description, and 12 tags.\n\n"
         "Transcript:\n" + transcript
     )
     try:
@@ -477,7 +523,8 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         total_seg = span
 
     t_sec = min(max(segments[0][0] + 5.0, float(ans.get("thumb_sec") or (segments[0][0] + 20.0))), max(1.0, dur - 2.0))
-    title = (ans.get("title") or f"{pick['streamer']}'s Craziest {pick['game']} Moments!")[:95]
+    raw_title = (ans.get("title") or f"{pick['streamer']} {pick['game']} Highlights")
+    title, thumb_hook = lint_package(raw_title, ans.get("thumb_text") or "WATCH THIS", max_chars=42)
     tags = [str(t) for t in (ans.get("tags") or [pick["streamer"], pick["game"], "gaming highlights"])][:15]
 
     out_mp4 = work_dir / f"publish_{int(time.time())}.mp4"
@@ -529,7 +576,7 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         check=True,
         timeout=60,
     )
-    enhance_thumbnail(thumb_jpg, ans.get("thumb_text") or "CRAZY MOMENT")
+    enhance_thumbnail(thumb_jpg, thumb_hook)
 
     print(f"[UPLOAD-LONG] Uploading ({total_seg/60:.1f} min, {len(segments)} parts): '{title}'...", flush=True)
     rid, _ = accounts.youtube_upload(acc, out_mp4, title, desc[:4900], tags, "public")
@@ -645,11 +692,11 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
         "required": ["hook", "title", "description", "highlight_words", "tags"],
     }
     prompt = (
-        f"Package a viral YouTube Short (<60 chars title, instant hook) from {pick['streamer']} playing {pick['game']}.\n"
+        f"Package a viral YouTube Short from {pick['streamer']} playing {pick['game']}.\n"
         f"Twitch clip title: {pick['title']} ({pick['views']:,} views on Twitch).\nTranscript: {spoken}\n"
-        "Return: hook (2-4 bold CAPS words shown on video top banner, e.g. 'NO WAY HE DID THIS'), "
-        "title (<= 58 chars, MUST include streamer & game name with curiosity/payoff), "
-        "description (1-2 punchy lines + #Shorts), highlight_words (3-5 power words from transcript), tags (6-10 tags)."
+        "Return: hook (MAX 3 bold CAPS words shown on video top banner using DIFFERENT words from title, e.g. 'NO WAY' or 'HE PANICS'), "
+        "title (STRICTLY <= 40 chars, MUST include streamer & game name, zero vague words like insane/crazy), "
+        "description (1-2 search-friendly lines), highlight_words (3-5 power words from transcript), tags (6-10 tags)."
     )
     try:
         ans, _, _ = ai.call(ai.models()[0], prompt, schema, timeout=45)
@@ -657,8 +704,9 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
         print(f"[WARN] Hero Gemini packaging fallback: {e}", flush=True)
         ans = {}
 
-    hook = str(ans.get("hook") or f"{pick['streamer'].upper()} WENT WILD")[:45]
-    title = str(ans.get("title") or f"{pick['streamer']} goes viral in {pick['game']}")[:70]
+    raw_hook = str(ans.get("hook") or "WATCH THIS")
+    raw_title = str(ans.get("title") or f"{pick['streamer']} in {pick['game']}")
+    title, hook = lint_package(raw_title, raw_hook, max_chars=40)
     desc = str(ans.get("description") or f"{pick['streamer']} in {pick['game']}!\n\n#Shorts").strip()
     if "#shorts" not in desc.lower():
         desc += "\n\n#Shorts"
