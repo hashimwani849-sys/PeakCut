@@ -85,12 +85,12 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           CLOUD_SLICE_SEC: "420"
           CLOUD_MAX_CLIPS: "2"
-          CLOUD_MIN_LEN: "15"
-          CLOUD_MAX_LEN: "35"
+          CLOUD_MIN_LEN: "12"
+          CLOUD_MAX_LEN: "23"
           CLOUD_MAX_DAILY_UPLOADS: "1"
           CLOUD_BATCH_UPLOADS: "1"
           CLOUD_MIN_UPLOAD_GAP_SEC: "28800"
-          CLOUD_TARGET_BUFFER: "6"
+          CLOUD_TARGET_BUFFER: "8"
           CLOUD_MODE: ${{ github.event.inputs.mode || 'auto' }}
           CLOUD_TARGET_DAY: ${{ github.event.inputs.target_day || '' }}
         run: python cloud_runner.py

@@ -26,8 +26,8 @@ SEEN_FILE = config.DATA_DIR / "cloud_seen.json"
 QUEUE_DIR = config.DATA_DIR / "cloud_queue"
 SLICE_SEC = int(os.environ.get("CLOUD_SLICE_SEC", "420"))    # 7-minute highlight slice
 MAX_CLIPS = int(os.environ.get("CLOUD_MAX_CLIPS", "2"))
-MIN_LEN = int(os.environ.get("CLOUD_MIN_LEN", "15"))
-MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "35"))
+MIN_LEN = int(os.environ.get("CLOUD_MIN_LEN", "12"))
+MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "23"))
 MAX_DAILY_UPLOADS = int(os.environ.get("CLOUD_MAX_DAILY_UPLOADS", "1"))
 BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "1"))
 MIN_UPLOAD_GAP_SEC = int(os.environ.get("CLOUD_MIN_UPLOAD_GAP_SEC", "28800"))
@@ -378,9 +378,9 @@ def render_slice_into_queue(seen: dict) -> int:
         "max_clips": MAX_CLIPS,
         "min_len": MIN_LEN,
         "max_len": MAX_LEN,
-        "style": "bounce",
-        "layout": "blur",
-        "quality": 720,
+        "style": "hype",
+        "layout": "gameplay",
+        "quality": 1080,
         "captions": True,
     }
     job = jobs.create({"type": "file", "path": str(slice_path), "name": f"{pick['title']} - {pick['streamer']}"}, opts, enqueue=False)
@@ -404,7 +404,7 @@ def render_slice_into_queue(seen: dict) -> int:
         if "#shorts" not in desc.lower():
             desc = (desc + "\n\n#Shorts").strip()
         tags = c.get("hashtags") or []
-        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"], extra={"game": pick["game"]})
+        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"], extra={"game": pick["game"], "priority": 50})
         print(f"[STAGED] {dst.name}: '{title}'", flush=True)
         staged += 1
 
@@ -742,9 +742,16 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
     hl = [str(w) for w in (ans.get("highlight_words") or [])][:6]
 
     clip_cfg = {
-        "start": 0.0, "end": dur, "style": "bounce", "layout": "blur",
+        "start": 0.0, "end": dur, "style": "hype", "layout": "gameplay",
         "captions": True, "hook": hook, "highlight_words": hl,
     }
+    try:
+        from studio import facecam
+        fc = facecam.detect(str(src), ask=brain.look_for_facecam)
+        if fc and fc.get("conf") == "high":
+            clip_cfg["facecam"] = [fc["x"], fc["y"], fc["w"], fc["h"]]
+    except Exception:  # noqa: BLE001
+        pass
     out = render.render_clip(src, work_dir / "out", "hero", clip_cfg, words, info["width"], info["height"])
     rendered_mp4 = work_dir / "out" / out["file"]
     dst = stage_clip(
