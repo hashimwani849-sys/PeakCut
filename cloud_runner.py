@@ -197,13 +197,17 @@ def pick_viral_twitch_slice(seen: dict, slice_sec: int = SLICE_SEC, min_span: fl
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] discover failed: {e}", flush=True)
 
-    # Prefer English high-CTR gaming solo streamers first, then highest live viewer count
+    # Rotate games & streamers so we post ALL viral gaming hits alongside GTA 6 (not only GTA 6!)
+    last_game = str(seen.get("last_game") or "").strip().lower()
+    last_streamer = str(seen.get("last_streamer") or "").strip().lower()
     streams = [s for s in streams if isinstance(s, dict) and (s.get("channels") or {}).get("twitch")]
     streams.sort(
         key=lambda s: (
             s.get("lang") == "en",
             s["channels"]["twitch"].rstrip("/").split("/")[-1].lower() not in TOURNAMENT_LOGINS,
             (s.get("game") or "").strip().lower() in HIGH_CTR_GAMES,
+            bool(last_game and (s.get("game") or "").strip().lower() != last_game),
+            bool(last_streamer and (s.get("name") or "").strip().lower() != last_streamer),
             int(s.get("viewers") or 0),
         ),
         reverse=True,
@@ -301,10 +305,16 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
             continue
         eligible.append((pair, meta))
 
+    last_pub_game = str(seen.get("last_published_game") or "grand theft auto vi").strip().lower()
+    last_pub_streamer = str(seen.get("last_published_streamer") or "ohnepixel").strip().lower()
+
     def _rank_item(item):
         pair, meta = item
-        text = f"{meta.get('streamer', '')} {meta.get('title', '')}".lower()
-        return (int(meta.get("priority", 0)), "ohnepixel" in text or "kaicenat" in text, "gta" in text, pair[0].name)
+        game_l = str(meta.get("game") or ("gta 6" if "gta" in str(meta.get("title", "")).lower() else "")).strip().lower()
+        strm_l = str(meta.get("streamer") or "").strip().lower()
+        diff_game = bool(game_l and game_l != last_pub_game)
+        diff_strm = bool(strm_l and strm_l != last_pub_streamer)
+        return (int(meta.get("priority", 0)), diff_game, diff_strm, pair[0].name)
     eligible.sort(key=_rank_item, reverse=True)
 
     uploaded = 0
@@ -313,6 +323,13 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
             break
         title = (meta.get("title") or "Gaming Highlight").strip()
         streamer = (meta.get("streamer") or "").strip()
+        game = (meta.get("game") or "").strip()
+        if not game and "gta" in title.lower():
+            game = "Grand Theft Auto VI"
+        elif not game and "valorant" in title.lower():
+            game = "VALORANT"
+        elif not game and "fortnite" in title.lower():
+            game = "Fortnite"
         if streamer and streamer.lower() not in title.lower() and len(f"{streamer}: {title}") <= 44:
             title = f"{streamer}: {title}"
         title, _ = lint_package(title, max_chars=44)
@@ -321,6 +338,7 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
             meta.get("description") or "",
             meta.get("tags") or [],
             streamer=streamer,
+            game=game,
             is_short=True,
         )
         print(f"[UPLOAD] Uploading {mp4.name}: '{title}'...", flush=True)
@@ -331,6 +349,10 @@ def publish_from_queue(acc: dict, seen: dict, day: str, limit: int) -> int:
         by_day = seen.setdefault("uploads_by_day", {})
         by_day[day] = int(by_day.get(day, 0)) + 1
         seen["last_upload_ts"] = time.time()
+        if game:
+            seen["last_published_game"] = game
+        if streamer:
+            seen["last_published_streamer"] = streamer
         save_seen(seen)
         uploaded += 1
     return uploaded
@@ -382,11 +404,13 @@ def render_slice_into_queue(seen: dict) -> int:
         if "#shorts" not in desc.lower():
             desc = (desc + "\n\n#Shorts").strip()
         tags = c.get("hashtags") or []
-        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"])
+        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"], extra={"game": pick["game"]})
         print(f"[STAGED] {dst.name}: '{title}'", flush=True)
         staged += 1
 
     seen["slices"].append(pick["key"])
+    seen["last_game"] = pick["game"]
+    seen["last_streamer"] = pick["streamer"]
     save_seen(seen)
 
     slice_path.unlink(missing_ok=True)
@@ -597,6 +621,10 @@ def publish_long_video(acc: dict, seen: dict) -> int:
         print(f"[WARN] Custom thumbnail skipped: {e}", flush=True)
 
     seen["slices"].append(pick["key"])
+    seen["last_game"] = pick["game"]
+    seen["last_streamer"] = pick["streamer"]
+    seen["last_published_game"] = pick["game"]
+    seen["last_published_streamer"] = pick["streamer"]
     seen["last_upload_ts"] = time.time()
     save_seen(seen)
     for p in (slice_path, out_mp4, thumb_jpg):
@@ -721,7 +749,7 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
     rendered_mp4 = work_dir / "out" / out["file"]
     dst = stage_clip(
         rendered_mp4, title, desc, tags, pick["streamer"],
-        extra={"priority": 100, "publish_after_ist": target_day, "twitch_views": pick["views"]},
+        extra={"game": pick["game"], "priority": 100, "publish_after_ist": target_day, "twitch_views": pick["views"]},
     )
     seen["slices"].append(pick["key"])
     save_seen(seen)
