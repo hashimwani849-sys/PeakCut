@@ -236,6 +236,23 @@ def pick_viral_twitch_slice(seen: dict, slice_sec: int = SLICE_SEC, min_span: fl
             if not vurl or dur < min_span:
                 continue
             start = 600.0 if dur > slice_sec + 900 else 0.0
+            has_unseen = False
+            s_chk = start
+            while s_chk + min_span <= dur:
+                if f"{key_prefix}{vid}:{int(s_chk)}" not in seen_set:
+                    has_unseen = True
+                    break
+                s_chk += slice_sec
+            if not has_unseen:
+                continue
+            try:
+                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=720]/best", "skip_download": True}) as chk_ydl:
+                    vinfo = chk_ydl.extract_info(vurl, download=False)
+                    if not (vinfo or {}).get("url"):
+                        continue
+            except Exception as e:  # noqa: BLE001
+                print(f"[SKIP-VOD] {login} {vurl} unavailable: {e}", flush=True)
+                continue
             while start + min_span <= dur:
                 end = min(dur, start + slice_sec)
                 key = f"{key_prefix}{vid}:{int(start)}"
