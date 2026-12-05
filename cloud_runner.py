@@ -27,7 +27,7 @@ QUEUE_DIR = config.DATA_DIR / "cloud_queue"
 SLICE_SEC = int(os.environ.get("CLOUD_SLICE_SEC", "420"))    # 7-minute highlight slice
 MAX_CLIPS = int(os.environ.get("CLOUD_MAX_CLIPS", "2"))
 MIN_LEN = int(os.environ.get("CLOUD_MIN_LEN", "12"))
-MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "23"))
+MAX_LEN = int(os.environ.get("CLOUD_MAX_LEN", "18"))
 MAX_DAILY_UPLOADS = int(os.environ.get("CLOUD_MAX_DAILY_UPLOADS", "1"))
 BATCH_UPLOADS = int(os.environ.get("CLOUD_BATCH_UPLOADS", "1"))
 MIN_UPLOAD_GAP_SEC = int(os.environ.get("CLOUD_MIN_UPLOAD_GAP_SEC", "28800"))
@@ -46,6 +46,10 @@ HIGH_CTR_GAMES = {
     "grand theft auto vi", "grand theft auto v", "escape from tarkov", "arc raiders",
     "valorant", "counter-strike", "apex legends", "halo infinite", "call of duty",
     "fortnite", "marvel rivals", "minecraft", "rainbow six siege",
+}
+NON_GAMING_CATEGORIES = {
+    "", "just chatting", "irl", "music", "art", "talk shows & podcasts",
+    "asmr", "special events", "sports", "dj",
 }
 
 
@@ -85,6 +89,7 @@ _PKG_STOP = {
     "the", "a", "an", "of", "for", "to", "in", "on", "and", "or",
     "is", "are", "with", "your", "you", "my", "i", "this", "that", "it",
 }
+_DANGLING_TAIL = _PKG_STOP | {"from", "into", "about", "over", "under", "by", "at", "as", "with", "when", "while", "after", "before"}
 _THUMB_FALLBACKS = ("HE PANICS", "NO WAY", "WATCH THIS", "GONE WRONG")
 
 
@@ -107,6 +112,10 @@ def lint_package(title: str, thumb_text: str = "", max_chars: int = 44) -> tuple
         cut = out_t[:max_chars].rsplit(" ", 1)[0].rstrip(",:- ")
         if len(cut) >= 18:
             out_t = cut
+    words_out = out_t.split()
+    while len(words_out) > 2 and re.sub(r"[^a-z0-9]", "", words_out[-1].lower()) in _DANGLING_TAIL:
+        words_out.pop()
+    out_t = " ".join(words_out).rstrip(",:- ") or out_t
 
     t_words = set(re.findall(r"[a-z0-9']+", out_t.lower())) - _PKG_STOP
     thumb_words = [w for w in str(thumb_text or "").upper().split()[:3]]
@@ -200,7 +209,12 @@ def pick_viral_twitch_slice(seen: dict, slice_sec: int = SLICE_SEC, min_span: fl
     # Rotate games & streamers so we post ALL viral gaming hits alongside GTA 6 (not only GTA 6!)
     last_game = str(seen.get("last_game") or "").strip().lower()
     last_streamer = str(seen.get("last_streamer") or "").strip().lower()
-    streams = [s for s in streams if isinstance(s, dict) and (s.get("channels") or {}).get("twitch")]
+    streams = [
+        s for s in streams
+        if isinstance(s, dict)
+        and (s.get("channels") or {}).get("twitch")
+        and (s.get("game") or "").strip().lower() not in NON_GAMING_CATEGORIES
+    ]
     streams.sort(
         key=lambda s: (
             s.get("lang") == "en",
@@ -421,7 +435,7 @@ def render_slice_into_queue(seen: dict) -> int:
         if "#shorts" not in desc.lower():
             desc = (desc + "\n\n#Shorts").strip()
         tags = c.get("hashtags") or []
-        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"], extra={"game": pick["game"], "priority": 50})
+        dst = stage_clip(clip_path, title, desc, tags, pick["streamer"], extra={"game": pick["game"], "priority": 60})
         print(f"[STAGED] {dst.name}: '{title}'", flush=True)
         staged += 1
 

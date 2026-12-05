@@ -86,7 +86,7 @@ jobs:
           CLOUD_SLICE_SEC: "420"
           CLOUD_MAX_CLIPS: "2"
           CLOUD_MIN_LEN: "12"
-          CLOUD_MAX_LEN: "23"
+          CLOUD_MAX_LEN: "18"
           CLOUD_MAX_DAILY_UPLOADS: "1"
           CLOUD_BATCH_UPLOADS: "1"
           CLOUD_MIN_UPLOAD_GAP_SEC: "28800"
