@@ -43,6 +43,9 @@ VTUBER_REACTION_CREATORS = {
     "ironmouse", "cdawgva", "vedal987", "emiru", "extraemily",
     "shylily", "filian", "pokimane", "valkyrae", "mizkif",
 }
+KICK_HERO_CREATORS = ("xqc", "adinross", "n3on", "nickmercs", "westcol")
+YT_HERO_HANDLES = ("@IShowSpeed", "@KaiCenatLive", "@ironmouse", "@caseoh_", "@Jynxzi", "@MrBeastGaming")
+BAD_CLIP_WORDS = {"nude", "nsfw", "onlyfans", "porn", "sex", "bikini", "boob", "ass"}
 SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
 SEED_DAY = "2026-11-28"
 SEED_COUNT = 2
@@ -670,11 +673,16 @@ def publish_long_video(acc: dict, seen: dict) -> int:
     return 0
 
 
-def pick_hero_twitch_clip(seen: dict) -> dict | None:
-    """Find the highest-impact 14-36s viral Twitch clip (Ironmouse/VTubers/funny reaction + gaming)."""
-    seen_set = set(seen.get("slices", []))
-    last_streamer = str(seen.get("last_published_streamer") or "").strip().lower()
-    bad_words = {"nude", "nsfw", "onlyfans", "porn", "sex", "bikini", "boob", "ass"}
+def _clip_ok(cid: str, title: str, dur: float, views: int, min_views: int, seen_set: set[str], key: str) -> bool:
+    """Common filter for hero viral clips across YouTube, Twitch, and Kick."""
+    if not cid or key in seen_set or not (14.0 <= dur <= 55.0) or views < min_views:
+        return False
+    t_low = title.lower()
+    return not any(bw in t_low for bw in BAD_CLIP_WORDS)
+
+
+def _fetch_twitch_hero_clips(seen_set: set[str], last_streamer: str) -> list[dict]:
+    """Fetch 50K-2.7M+ view viral Twitch clips across ALL_TIME and LAST_MONTH."""
     q = """query($login: String!, $period: ClipsPeriod!) {
       user(login: $login) {
         displayName
@@ -683,7 +691,7 @@ def pick_hero_twitch_clip(seen: dict) -> dict | None:
         }
       }
     }"""
-    candidates = []
+    out = []
     for period, min_views in (("ALL_TIME", 200_000), ("LAST_MONTH", 50_000)):
         for login in HERO_CREATORS:
             try:
@@ -703,14 +711,12 @@ def pick_hero_twitch_clip(seen: dict) -> dict | None:
                     title = (n.get("title") or "").strip()
                     views = int(n.get("viewCount") or 0)
                     key = f"clip:{cid}"
-                    if not cid or key in seen_set or not (14.0 <= dur <= 52.0) or views < min_views:
-                        continue
-                    t_low = title.lower()
-                    if any(bw in t_low for bw in bad_words):
+                    if not _clip_ok(cid, title, dur, views, min_views, seen_set, key):
                         continue
                     score = views * (1.25 if login == "ironmouse" else 1.0)
-                    candidates.append({
+                    out.append({
                         "key": key,
+                        "platform": "twitch",
                         "login": login,
                         "streamer": sname,
                         "game": game or "Just Chatting",
@@ -722,28 +728,132 @@ def pick_hero_twitch_clip(seen: dict) -> dict | None:
                         "diff_streamer": bool(not last_streamer or sname.lower() != last_streamer),
                     })
             except Exception as e:  # noqa: BLE001
-                print(f"[WARN] Hero clip lookup failed for {login} ({period}): {e}", flush=True)
-        if any(c["views"] >= 500_000 for c in candidates):
+                print(f"[WARN] Twitch clip lookup failed for {login} ({period}): {e}", flush=True)
+        if any(c["views"] >= 500_000 for c in out):
             break
-    # Sort strictly by proven mega-virality (500K-3M+ views first) while rotating streamers
+    return out
+
+
+def _fetch_kick_hero_clips(seen_set: set[str], last_streamer: str) -> list[dict]:
+    """Fetch top-viewed Kick clips via public Kick v2 API (no login needed)."""
+    out = []
+    for login in KICK_HERO_CREATORS:
+        try:
+            r = httpx.get(
+                f"https://kick.com/api/v2/channels/{login}/clips?sort=view&time=all",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=12,
+            )
+            if r.status_code >= 400:
+                continue
+            for n in (r.json().get("clips") or [])[:15]:
+                cid = str(n.get("id") or "")
+                dur = float(n.get("duration") or 0)
+                views = int(n.get("views") or 0)
+                title = (n.get("title") or "").strip()
+                url = n.get("clip_url") or n.get("video_url") or ""
+                cat = ((n.get("category") or {}).get("name") or "IRL").strip()
+                key = f"kick:{cid}"
+                if not url or not _clip_ok(cid, title, dur, views, 100_000, seen_set, key):
+                    continue
+                out.append({
+                    "key": key,
+                    "platform": "kick",
+                    "login": login,
+                    "streamer": login,
+                    "game": cat,
+                    "title": title,
+                    "url": url,
+                    "views": views,
+                    "score": float(views),
+                    "dur": dur,
+                    "diff_streamer": bool(not last_streamer or login.lower() != last_streamer),
+                })
+        except Exception as e:  # noqa: BLE001
+            print(f"[WARN] Kick clip lookup failed for {login}: {e}", flush=True)
+    return out
+
+
+def _fetch_yt_hero_clips(seen_set: set[str], last_streamer: str) -> list[dict]:
+    """Fetch high-view YouTube Shorts (500K-50M+); safely skipped if datacenter IP is gated."""
+    out = []
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "playlistend": 8, "skip_download": True}
+    for handle in YT_HERO_HANDLES:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/{handle}/shorts", download=False)
+            sname = handle.lstrip("@")
+            for n in (info or {}).get("entries") or []:
+                vid = str(n.get("id") or "")
+                views = int(n.get("view_count") or 0)
+                dur = float(n.get("duration") or 25.0)
+                title = (n.get("title") or "").strip()
+                key = f"yt:{vid}"
+                if not _clip_ok(vid, title, dur, views, 500_000, seen_set, key):
+                    continue
+                out.append({
+                    "key": key,
+                    "platform": "youtube",
+                    "login": sname.lower(),
+                    "streamer": sname,
+                    "game": "Gaming",
+                    "title": title,
+                    "url": f"https://www.youtube.com/shorts/{vid}",
+                    "views": views,
+                    "score": float(views),
+                    "dur": dur,
+                    "diff_streamer": bool(not last_streamer or sname.lower() != last_streamer),
+                })
+        except Exception as e:  # noqa: BLE001
+            print(f"[WARN] YouTube clip lookup skipped for {handle}: {e}", flush=True)
+    return out
+
+
+def pick_hero_viral_clips(seen: dict) -> list[dict]:
+    """Return proven mega-viral (100K-50M+ views) Shorts/clips ranked across YouTube, Twitch, and Kick."""
+    seen_set = set(seen.get("slices", []))
+    last_streamer = str(seen.get("last_published_streamer") or "").strip().lower()
+    candidates = []
+    candidates.extend(_fetch_yt_hero_clips(seen_set, last_streamer))
+    candidates.extend(_fetch_twitch_hero_clips(seen_set, last_streamer))
+    candidates.extend(_fetch_kick_hero_clips(seen_set, last_streamer))
+    # Rotate platforms/creators while always keeping 500K+ million-view hits on top
     candidates.sort(key=lambda c: (c["views"] >= 500_000, c["diff_streamer"], c["score"]), reverse=True)
-    return candidates[0] if candidates else None
+    return candidates
+
+
+def pick_hero_twitch_clip(seen: dict) -> dict | None:
+    """Backwards-compatible helper returning #1 ranked clip across YouTube, Twitch, and Kick."""
+    cands = pick_hero_viral_clips(seen)
+    return cands[0] if cands else None
 
 
 def prepare_hero_clip(seen: dict, target_day: str) -> int:
-    """Download the #1 proven viral Twitch gaming clip, render 9:16 bounce Short, and hold until target_day."""
-    pick = pick_hero_twitch_clip(seen)
-    if not pick:
-        print("[NONE] No eligible viral Twitch clip found.", flush=True)
+    """Download the #1 proven viral clip (YouTube/Twitch/Kick), render 9:16 bounce Short, and stage it."""
+    cands = pick_hero_viral_clips(seen)
+    if not cands:
+        print("[NONE] No eligible viral clip found across YouTube/Twitch/Kick.", flush=True)
         return 1
 
-    print(f"[PICK-HERO] {pick['streamer']} | {pick['views']:,} Twitch views | {pick['dur']:.0f}s | {pick['game']} | {pick['url']}", flush=True)
     work_dir = config.TMP_DIR / "cloud_hero"
-    shutil.rmtree(work_dir, ignore_errors=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
+    pick = None
     src = work_dir / "raw.mp4"
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=1080]/best", "outtmpl": str(src)}) as ydl:
-        ydl.download([pick["url"]])
+    for cand in cands[:6]:
+        print(f"[PICK-HERO] ({cand['platform']}) {cand['streamer']} | {cand['views']:,} views | {cand['dur']:.0f}s | {cand['game']} | {cand['url']}", flush=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=1080]/best", "outtmpl": str(src)}) as ydl:
+                ydl.download([cand["url"]])
+            if src.is_file() and src.stat().st_size > 100_000:
+                pick = cand
+                break
+        except Exception as e:  # noqa: BLE001
+            print(f"[SKIP-HERO] {cand['platform']} {cand['streamer']} download failed ({e}); falling back to next candidate...", flush=True)
+            seen.setdefault("slices", []).append(cand["key"])
+    if not pick:
+        print("[NONE] Top viral candidates could not be downloaded.", flush=True)
+        return 1
 
     info = media.probe(src)
     dur = float(info["duration"] or pick["dur"])
