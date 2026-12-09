@@ -35,9 +35,14 @@ TARGET_BUFFER = int(os.environ.get("CLOUD_TARGET_BUFFER", "6"))
 RUN_MODE = os.environ.get("CLOUD_MODE", "auto").strip().lower() or "auto"
 TARGET_DAY = os.environ.get("CLOUD_TARGET_DAY", "").strip()
 HERO_CREATORS = (
-    "kaicenat", "ohnepixel", "caseoh_", "jynxzi", "ishowspeed",
-    "fanum", "duke", "zackrawrr", "stableronaldo", "xqc", "tenz",
+    "ironmouse", "cdawgva", "vedal987", "emiru", "extraemily",
+    "shylily", "filian", "pokimane", "valkyrae", "mizkif",
+    "caseoh_", "kaicenat", "jynxzi", "ishowspeed", "xqc", "fanum", "ohnepixel",
 )
+VTUBER_REACTION_CREATORS = {
+    "ironmouse", "cdawgva", "vedal987", "emiru", "extraemily",
+    "shylily", "filian", "pokimane", "valkyrae", "mizkif",
+}
 SEED_ACCOUNT_ID = "yt_UCPaNhoJRDry35NzkPjbPw-g"
 SEED_DAY = "2026-11-28"
 SEED_COUNT = 2
@@ -45,8 +50,10 @@ TOURNAMENT_LOGINS = {"pgl", "esl_csgo", "eslcs", "valorant", "riotgames", "blast
 HIGH_CTR_GAMES = {
     "grand theft auto vi", "grand theft auto v", "escape from tarkov", "arc raiders",
     "valorant", "counter-strike", "apex legends", "halo infinite", "call of duty",
-    "fortnite", "marvel rivals", "minecraft", "rainbow six siege",
+    "fortnite", "marvel rivals", "minecraft", "rainbow six siege", "roblox",
+    "elden ring", "lethal company", "among us", "content warning",
 }
+HERO_EXTRA_CATEGORIES = HIGH_CTR_GAMES | {"just chatting", "irl", "special events", "music", "art"}
 NON_GAMING_CATEGORIES = {
     "", "just chatting", "irl", "music", "art", "talk shows & podcasts",
     "asmr", "special events", "sports", "dj",
@@ -664,12 +671,13 @@ def publish_long_video(acc: dict, seen: dict) -> int:
 
 
 def pick_hero_twitch_clip(seen: dict) -> dict | None:
-    """Find the single highest-view-count 15-38s viral gaming Twitch clip from the past week."""
+    """Find the highest-impact 14-36s viral Twitch clip (Ironmouse/VTubers/funny reaction + gaming)."""
     seen_set = set(seen.get("slices", []))
+    last_streamer = str(seen.get("last_published_streamer") or "").strip().lower()
     q = """query($login: String!, $period: ClipsPeriod!) {
       user(login: $login) {
         displayName
-        clips(first: 10, criteria: { period: $period }) {
+        clips(first: 12, criteria: { period: $period }) {
           edges { node { id title viewCount durationSeconds url game { name } } }
         }
       }
@@ -692,22 +700,26 @@ def pick_hero_twitch_clip(seen: dict) -> dict | None:
                 game = ((n.get("game") or {}).get("name") or "").strip()
                 views = int(n.get("viewCount") or 0)
                 key = f"clip:{cid}"
-                if not cid or key in seen_set or not (15.0 <= dur <= 38.0):
+                if not cid or key in seen_set or not (14.0 <= dur <= 36.0) or views < 500:
                     continue
-                if game.lower() not in HIGH_CTR_GAMES:
+                if game.lower() not in HERO_EXTRA_CATEGORIES:
                     continue
+                score = views * (2.5 if login == "ironmouse" else 1.8 if login in VTUBER_REACTION_CREATORS else 1.0)
                 candidates.append({
                     "key": key,
+                    "login": login,
                     "streamer": sname,
-                    "game": game,
+                    "game": game or "Just Chatting",
                     "title": n.get("title") or "",
                     "url": n.get("url") or "",
                     "views": views,
+                    "score": score,
                     "dur": dur,
+                    "diff_streamer": bool(last_streamer and sname.lower() != last_streamer),
                 })
         except Exception as e:  # noqa: BLE001
             print(f"[WARN] Hero clip lookup failed for {login}: {e}", flush=True)
-    candidates.sort(key=lambda c: c["views"], reverse=True)
+    candidates.sort(key=lambda c: (c["diff_streamer"], c["login"] in VTUBER_REACTION_CREATORS, c["score"]), reverse=True)
     return candidates[0] if candidates else None
 
 
@@ -785,14 +797,14 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
         pass
     out = render.render_clip(src, work_dir / "out", "hero", clip_cfg, words, info["width"], info["height"])
     rendered_mp4 = work_dir / "out" / out["file"]
-    dst = stage_clip(
-        rendered_mp4, title, desc, tags, pick["streamer"],
-        extra={"game": pick["game"], "priority": 100, "publish_after_ist": target_day, "twitch_views": pick["views"]},
-    )
+    extra = {"game": pick["game"], "priority": 120, "twitch_views": pick["views"]}
+    if target_day:
+        extra["publish_after_ist"] = target_day
+    dst = stage_clip(rendered_mp4, title, desc, tags, pick["streamer"], extra=extra)
     seen["slices"].append(pick["key"])
     save_seen(seen)
     shutil.rmtree(work_dir, ignore_errors=True)
-    print(f"[STAGED-HERO] {dst.name} | publish_after_ist={target_day} | '{title}'", flush=True)
+    print(f"[STAGED-HERO] {dst.name} | publish_after_ist={target_day or 'now'} | '{title}'", flush=True)
     return 0
 
 
@@ -840,6 +852,17 @@ def main() -> int:
         )
 
         uploaded = 0
+        # Ensure at least 1 proven Ironmouse/VTuber/viral hero clip is staged ahead of random VOD slices
+        hero_queued = sum(
+            1 for _, mf in list_queued_clips()
+            if int(json.loads(mf.read_text(encoding="utf-8")).get("priority", 0)) >= 100
+        )
+        if hero_queued == 0 and RUN_MODE in ("auto", "prepare_only"):
+            try:
+                prepare_hero_clip(seen, target_day="")
+            except Exception as e:  # noqa: BLE001
+                print(f"[WARN] Auto hero clip prep skipped: {e}", flush=True)
+
         if RUN_MODE != "prepare_only" and remaining_today > 0:
             uploaded += publish_from_queue(acc, seen, day, min(BATCH_UPLOADS, remaining_today))
             uploaded_today = int(seen["uploads_by_day"].get(day, 0))
