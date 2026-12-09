@@ -838,17 +838,29 @@ def prepare_hero_clip(seen: dict, target_day: str) -> int:
     work_dir = config.TMP_DIR / "cloud_hero"
     pick = None
     src = work_dir / "raw.mp4"
-    for cand in cands[:6]:
+    yt_blocked = False
+    tries = 0
+    for cand in cands:
+        if yt_blocked and cand["platform"] == "youtube":
+            continue
+        if tries >= 8:
+            break
+        tries += 1
         print(f"[PICK-HERO] ({cand['platform']}) {cand['streamer']} | {cand['views']:,} views | {cand['dur']:.0f}s | {cand['game']} | {cand['url']}", flush=True)
         shutil.rmtree(work_dir, ignore_errors=True)
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=1080]/best", "outtmpl": str(src)}) as ydl:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "format": "best[height<=1080]/best", "merge_output_format": "mp4", "outtmpl": str(src)}) as ydl:
                 ydl.download([cand["url"]])
             if src.is_file() and src.stat().st_size > 100_000:
                 pick = cand
                 break
         except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            if cand["platform"] == "youtube" and ("not a bot" in msg.lower() or "sign in" in msg.lower()):
+                yt_blocked = True
+                print("[SKIP-HERO] YouTube bot-gated on cloud IP; skipping remaining YouTube candidates -> Twitch/Kick.", flush=True)
+                continue
             print(f"[SKIP-HERO] {cand['platform']} {cand['streamer']} download failed ({e}); falling back to next candidate...", flush=True)
             seen.setdefault("slices", []).append(cand["key"])
     if not pick:
