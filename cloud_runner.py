@@ -674,52 +674,59 @@ def pick_hero_twitch_clip(seen: dict) -> dict | None:
     """Find the highest-impact 14-36s viral Twitch clip (Ironmouse/VTubers/funny reaction + gaming)."""
     seen_set = set(seen.get("slices", []))
     last_streamer = str(seen.get("last_published_streamer") or "").strip().lower()
+    bad_words = {"nude", "nsfw", "onlyfans", "porn", "sex", "bikini", "boob", "ass"}
     q = """query($login: String!, $period: ClipsPeriod!) {
       user(login: $login) {
         displayName
-        clips(first: 12, criteria: { period: $period }) {
+        clips(first: 20, criteria: { period: $period }) {
           edges { node { id title viewCount durationSeconds url game { name } } }
         }
       }
     }"""
     candidates = []
-    for login in HERO_CREATORS:
-        try:
-            r = httpx.post(
-                "https://gql.twitch.tv/gql",
-                headers={"Client-Id": "kimne78kx3ncx6brgo4mv6wki5h1ko"},
-                json={"query": q, "variables": {"login": login, "period": "LAST_WEEK"}},
-                timeout=15,
-            ).json()
-            u = (r.get("data") or {}).get("user") or {}
-            sname = u.get("displayName") or login
-            for e in ((u.get("clips") or {}).get("edges") or []):
-                n = e.get("node") or {}
-                cid = n.get("id") or ""
-                dur = float(n.get("durationSeconds") or 0)
-                game = ((n.get("game") or {}).get("name") or "").strip()
-                views = int(n.get("viewCount") or 0)
-                key = f"clip:{cid}"
-                if not cid or key in seen_set or not (14.0 <= dur <= 36.0) or views < 500:
-                    continue
-                if game.lower() not in HERO_EXTRA_CATEGORIES:
-                    continue
-                score = views * (2.5 if login == "ironmouse" else 1.8 if login in VTUBER_REACTION_CREATORS else 1.0)
-                candidates.append({
-                    "key": key,
-                    "login": login,
-                    "streamer": sname,
-                    "game": game or "Just Chatting",
-                    "title": n.get("title") or "",
-                    "url": n.get("url") or "",
-                    "views": views,
-                    "score": score,
-                    "dur": dur,
-                    "diff_streamer": bool(last_streamer and sname.lower() != last_streamer),
-                })
-        except Exception as e:  # noqa: BLE001
-            print(f"[WARN] Hero clip lookup failed for {login}: {e}", flush=True)
-    candidates.sort(key=lambda c: (c["diff_streamer"], c["login"] in VTUBER_REACTION_CREATORS, c["score"]), reverse=True)
+    for period, min_views in (("ALL_TIME", 200_000), ("LAST_MONTH", 50_000)):
+        for login in HERO_CREATORS:
+            try:
+                r = httpx.post(
+                    "https://gql.twitch.tv/gql",
+                    headers={"Client-Id": "kimne78kx3ncx6brgo4mv6wki5h1ko"},
+                    json={"query": q, "variables": {"login": login, "period": period}},
+                    timeout=15,
+                ).json()
+                u = (r.get("data") or {}).get("user") or {}
+                sname = u.get("displayName") or login
+                for e in ((u.get("clips") or {}).get("edges") or []):
+                    n = e.get("node") or {}
+                    cid = n.get("id") or ""
+                    dur = float(n.get("durationSeconds") or 0)
+                    game = ((n.get("game") or {}).get("name") or "").strip()
+                    title = (n.get("title") or "").strip()
+                    views = int(n.get("viewCount") or 0)
+                    key = f"clip:{cid}"
+                    if not cid or key in seen_set or not (14.0 <= dur <= 52.0) or views < min_views:
+                        continue
+                    t_low = title.lower()
+                    if any(bw in t_low for bw in bad_words):
+                        continue
+                    score = views * (1.25 if login == "ironmouse" else 1.0)
+                    candidates.append({
+                        "key": key,
+                        "login": login,
+                        "streamer": sname,
+                        "game": game or "Just Chatting",
+                        "title": title,
+                        "url": n.get("url") or "",
+                        "views": views,
+                        "score": score,
+                        "dur": dur,
+                        "diff_streamer": bool(not last_streamer or sname.lower() != last_streamer),
+                    })
+            except Exception as e:  # noqa: BLE001
+                print(f"[WARN] Hero clip lookup failed for {login} ({period}): {e}", flush=True)
+        if any(c["views"] >= 500_000 for c in candidates):
+            break
+    # Sort strictly by proven mega-virality (500K-3M+ views first) while rotating streamers
+    candidates.sort(key=lambda c: (c["views"] >= 500_000, c["diff_streamer"], c["score"]), reverse=True)
     return candidates[0] if candidates else None
 
 
